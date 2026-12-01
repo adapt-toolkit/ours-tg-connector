@@ -92,7 +92,49 @@ export function attachmentMeta(d: AttachmentDescriptor, messageId: number): { fi
   };
 }
 
-function buildAttachment(m: TelegramMessage, resolved?: ResolvedAttachment, fileWireId?: string): Record<string, unknown> | undefined {
+// Why the file channel did not deliver an attachment the connector DID obtain.
+// `error` is what the agent reads; the typed fields are carried only for a
+// refusal the daemon typed, so the agent can tell an Ours network size limit
+// apart from a Telegram-side limit (`omitted`) or an ordinary failure.
+export interface FileSendFailure {
+  error: string;
+  error_code?: 'FILE_TOO_LARGE';
+  bytes?: number;
+  envelope_bytes?: number;
+  limit?: number;
+}
+
+/**
+ * Map a send_file failure to what the agent is told. FILE_TOO_LARGE is the
+ * daemon's NETWORK transfer budget (a same-daemon recipient has none), so it is
+ * named as such, with the daemon's own figures — never collapsed into a generic
+ * failure, and never presented as a Telegram or universal file-size limit.
+ */
+export function describeFileSendFailure(err: unknown): FileSendFailure {
+  const e = err as { code?: unknown; details?: Record<string, unknown> } | null;
+  if (e && e.code === 'FILE_TOO_LARGE' && e.details) {
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const bytes = num(e.details.bytes);
+    const envelopeBytes = num(e.details.envelopeBytes);
+    const limit = num(e.details.limit);
+    return {
+      error: `file not sent: too large for an Ours network transfer (${bytes ?? '?'} bytes; ` +
+        `${envelopeBytes ?? '?'}-byte envelope over the ${limit ?? '?'}-byte network transfer limit)`,
+      error_code: 'FILE_TOO_LARGE',
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(envelopeBytes !== undefined ? { envelope_bytes: envelopeBytes } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    };
+  }
+  return { error: 'file transfer failed' };
+}
+
+function buildAttachment(
+  m: TelegramMessage,
+  resolved?: ResolvedAttachment,
+  fileWireId?: string,
+  fileFailure?: FileSendFailure,
+): Record<string, unknown> | undefined {
   const d = m.attachment;
   if (!d) return undefined;
   const { filename, mime } = attachmentMeta(d, m.message_id);
@@ -101,7 +143,7 @@ function buildAttachment(m: TelegramMessage, resolved?: ResolvedAttachment, file
     if (!fileWireId) {
       // send_file failed (or never returned a usable id): keep the metadata but
       // do not claim a transport/correlation that the receiver cannot resolve.
-      return { ...base, size: d.file_size ?? resolved.bytes.length, error: 'file transfer failed' };
+      return { ...base, size: d.file_size ?? resolved.bytes.length, ...(fileFailure ?? { error: 'file transfer failed' }) };
     }
     // Bytes travel via send_file; the envelope only points at them by wire_id.
     return { ...base, size: d.file_size ?? resolved.bytes.length, transport: 'send_file', wire_id: fileWireId };
@@ -128,6 +170,7 @@ export function buildEnvelope(
   resolved?: ResolvedAttachment,
   fileWireId?: string,
   transcription?: TranscriptionResult,
+  fileFailure?: FileSendFailure,
 ): string {
   const transcribed = transcription?.status === 'ok' && typeof transcription.text === 'string';
   // Voice notes have no caption (m.text === ''); only then does the transcript
@@ -135,7 +178,7 @@ export function buildEnvelope(
   const text = transcribed && m.text === '' ? (transcription!.text as string) : m.text;
   // Audio bytes are only announced when they were actually sent: the connector
   // omits `resolved` to deliver a text-only transcript (no attachment block).
-  const attachment = resolved ? buildAttachment(m, resolved, fileWireId) : undefined;
+  const attachment = resolved ? buildAttachment(m, resolved, fileWireId, fileFailure) : undefined;
   const envelope = {
     v: ENVELOPE_VERSION,
     source: 'telegram',
@@ -169,16 +212,21 @@ export function buildPlainPayload(
   resolved?: ResolvedAttachment,
   fileWireId?: string,
   transcription?: TranscriptionResult,
+  fileFailure?: FileSendFailure,
 ): string | undefined {
   const transcribed = transcription?.status === 'ok' && typeof transcription.text === 'string';
   const text = transcribed && m.text === '' ? (transcription!.text as string) : m.text;
-  if (text !== '') return text;
+  const lost = m.attachment && resolved?.ok && !fileWireId
+    ? `[Telegram ${m.attachment.kind} unavailable: ${fileFailure?.error ?? 'file transfer failed'}]`
+    : undefined;
+  // A file send that was ATTEMPTED and failed is reported even under a caption:
+  // otherwise the caption alone arrives and the agent never learns of the file.
+  // (No failure means no attempt — e.g. a transcribed voice note whose audio is
+  // deliberately not forwarded — and the text stands alone, as before.)
+  if (text !== '') return lost && fileFailure ? `${text}\n${lost}` : text;
   if (m.attachment && resolved && !resolved.ok) {
     const status = resolved.reason === 'too_large' ? 'omitted' : 'unavailable';
     return `[Telegram ${m.attachment.kind} ${status}: ${resolved.detail}]`;
   }
-  if (m.attachment && resolved?.ok && !fileWireId) {
-    return `[Telegram ${m.attachment.kind} unavailable: file transfer failed]`;
-  }
-  return undefined;
+  return lost;
 }
