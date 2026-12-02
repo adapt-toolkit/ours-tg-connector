@@ -5,7 +5,7 @@
 //
 // Run: node_modules/.bin/tsx tests/envelope.test.mjs
 
-import { attachmentMeta, buildEnvelope, buildPlainPayload, VOICE_MESSAGE_MIME } from '../src/envelope.ts';
+import { attachmentMeta, buildEnvelope, buildPlainPayload, describeFileSendFailure, VOICE_MESSAGE_MIME } from '../src/envelope.ts';
 
 let failures = 0;
 function assert(cond, msg) {
@@ -74,6 +74,40 @@ console.log('=== envelope transcription (voice STT) ===');
   assert(e5.attachment.transport === undefined && e5.attachment.wire_id === undefined,
     'send_file failure never advertises an unresolved transport correlation');
 }
+// A send_file refused by the daemon's NETWORK budget reaches the agent as that,
+// with the daemon's figures — in both payload modes, with or without a caption.
+{
+  const refusal = Object.assign(new Error('send_file: "a.zip" is 5016143 bytes and this contact is reached over the network…'), {
+    code: 'FILE_TOO_LARGE',
+    details: { filename: 'a.zip', bytes: 5_016_143, limit: 2_097_152, envelopeBytes: 5_016_993, maxPayloadBytes: 2_096_302 },
+  });
+  const failure = describeFileSendFailure(refusal);
+  assert(failure.error_code === 'FILE_TOO_LARGE' && failure.bytes === 5_016_143
+    && failure.envelope_bytes === 5_016_993 && failure.limit === 2_097_152, 'typed refusal keeps the daemon figures');
+  assert(/Ours network transfer/.test(failure.error) && /2097152-byte network transfer limit/.test(failure.error),
+    'and names the limit as the Ours NETWORK transfer limit');
+  assert(describeFileSendFailure(new Error('socket hang up')).error === 'file transfer failed'
+    && describeFileSendFailure(new Error('x')).error_code === undefined, 'an untyped failure stays generic, never claims a size limit');
+
+  const doc = { ...base, text: '', attachment: { kind: 'document', file_id: 'd1', file_name: 'a.zip', file_size: 5_016_143 } };
+  const resolved = { ok: true, bytes: Buffer.alloc(16) };
+  const env = JSON.parse(buildEnvelope(doc, resolved, undefined, undefined, failure));
+  assert(env.attachment.error === failure.error && env.attachment.error_code === 'FILE_TOO_LARGE'
+    && env.attachment.limit === 2_097_152 && env.attachment.envelope_bytes === 5_016_993,
+  'envelope attachment carries the typed network-limit refusal, not a generic failure');
+  assert(env.attachment.wire_id === undefined && env.attachment.transport === undefined, 'and claims no transport');
+  assert(buildPlainPayload(doc, resolved, undefined, undefined, failure) === `[Telegram document unavailable: ${failure.error}]`,
+    'plain mode reports the network-limit refusal');
+  assert(buildPlainPayload({ ...doc, text: 'see attached' }, resolved, undefined, undefined, failure)
+    === `see attached\n[Telegram document unavailable: ${failure.error}]`,
+  'plain mode: a caption no longer hides the refused file');
+  assert(buildPlainPayload({ ...doc, text: 'see attached' }, resolved, 'ours-file-ok') === 'see attached',
+    'plain mode: a delivered captioned file sends the caption alone, as before');
+  const voice = { ...base, text: '', attachment: { kind: 'voice', file_id: 'v9', file_size: 10 } };
+  assert(buildPlainPayload(voice, { ok: true, bytes: Buffer.alloc(10) }, undefined, { status: 'ok', text: 'transcript' })
+    === 'transcript', 'plain mode: deliberately unforwarded audio (no attempt) adds no failure notice');
+}
+
 // caption guard: an audio file WITH a caption keeps its caption as text
 {
   const audio = { ...base, text: 'my song', attachment: { kind: 'audio', file_id: 'a1', file_size: 10 } };

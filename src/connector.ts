@@ -86,8 +86,8 @@ import type { OursClient, AttachOursClientOptions } from '@ours.network/sdk';
 import { TelegramClient } from './telegram';
 import type { TelegramMessage, TelegramWidgetQuery, AttachmentDescriptor } from './telegram';
 import { WidgetStore, widgetCommands, widgetEligible, handleWidgetQuery, type WidgetDeps } from './widgets';
-import { buildEnvelope, buildPlainPayload, attachmentMeta } from './envelope';
-import type { PayloadMode, ResolvedAttachment, TranscriptionResult } from './envelope';
+import { buildEnvelope, buildPlainPayload, attachmentMeta, describeFileSendFailure } from './envelope';
+import type { FileSendFailure, PayloadMode, ResolvedAttachment, TranscriptionResult } from './envelope';
 import { transcribe } from './stt';
 import { watchWithRetry } from './watch';
 import { chatKey, isCatchAll, resolveRoute, deliveryTarget, isIdCommand, formatChatIdReply, DEFAULT_DENIED } from './routing';
@@ -642,22 +642,26 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
     // then references it so the agent correlates the two. Over-cap/failed
     // downloads send no file — the envelope still announces it (omitted/error).
     let fileWireId: string | undefined;
+    let fileFailure: FileSendFailure | undefined;
     if (m.attachment && resolved?.ok && sendAudio) {
       const meta = attachmentMeta(m.attachment, m.message_id);
       try {
-        // data_base64 rather than a path: the bytes came off Telegram and are in
-        // memory. Writing them to a temp file just to name it would put message
-        // content on this box's disk for no reason.
+        // Streamed to the daemon's staging route as raw bytes, then named by
+        // upload_id: no base64/JSON copy of the file on either side. The daemon
+        // picks the route; a same-daemon agent has no Ours size cap, a network
+        // contact gets a typed FILE_TOO_LARGE before anything is sent.
+        const staged = await client.uploadFile(resolved.bytes, { filename: meta.filename, mime: meta.mime });
         const r = await client.sendFile({
           contact: target,
-          data_base64: Buffer.from(resolved.bytes).toString('base64'),
+          upload_id: staged.upload_id,
           filename: meta.filename,
           mime: meta.mime,
           ...(replyToWireId ? { reply_to_wire_id: replyToWireId } : {}),
         });
-        // `introduced` is the one outcome with no wireId — it means the send took
-        // the introduction-request path and there is nothing yet to reference.
+        // Only a sent outcome carries `wire_id`; refused/migrating/deferred did
+        // not deliver the file and have nothing to reference.
         fileWireId = 'wire_id' in r ? r.wire_id : undefined;
+        if (!fileWireId) fileFailure = { error: `file not sent (${r.kind})` };
         if (fileWireId && m.message_id > 0) {
           conn.map.record(fileWireId, {
             chatId: String(m.chat_id), messageId: m.message_id, contactCid: target, direction: 'inbound',
@@ -667,14 +671,15 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
           log(`[${cfg.name}] sent file ${fileWireId ?? '<unknown>'} but daemon history storage failed`);
         }
       } catch (err) {
+        fileFailure = describeFileSendFailure(err);
         log(`[${cfg.name}] send_file to ${target} failed:`, String(err));
       }
     }
     // Omit `resolved` from the envelope when we are not announcing the audio, so
     // no attachment block is emitted for a text-only transcript.
     const body = cfg.payloadMode === 'plain'
-      ? buildPlainPayload(m, resolved, fileWireId, transcription)
-      : buildEnvelope(m, sendAudio ? resolved : undefined, fileWireId, transcription);
+      ? buildPlainPayload(m, resolved, fileWireId, transcription, fileFailure)
+      : buildEnvelope(m, sendAudio ? resolved : undefined, fileWireId, transcription, fileFailure);
     // In plain mode, a caption-less attachment is represented completely by
     // send_file. Do not manufacture an empty text message or a JSON wrapper.
     if (body === undefined) continue;
