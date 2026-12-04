@@ -38,15 +38,15 @@
     "test:v1-lifecycle": "node tests/v1-lifecycle.integration.mjs cli"
   },
   "dependencies": {
-    "@ours.network/sdk": "6.1.0",
+    "@ours.network/sdk": "6.2.1",
     "undici": "^7.28.0"
   },
   "devDependencies": {
-    "@ours.network/cli": "4.0.1",
+    "@ours.network/cli": "5.2.1",
     "@types/node": "^20.14.0",
     "esbuild": "^0.24.2",
     "tsx": "^4.19.0",
     "typescript": "^5.5.4",
-    "@ours.network/daemon": "5.2.0"
+    "@ours.network/daemon": "6.2.1"
   }
 }
