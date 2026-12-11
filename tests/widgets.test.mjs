@@ -33,12 +33,12 @@ const tmpDirs = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'tg-widgets-')); tmpDirs.push(d); return d; };
 const ctx = (address, wire = 'req-wire') => {
   const at = address.lastIndexOf('@');
-  return Object.freeze({ sender_cid: address.slice(at + 1), sender_name: address.slice(0, at), request_wire_id: wire });
+  return Object.freeze({ sender_cid: address.slice(at + 1), sender_identity: address.slice(0, at), sender_name: 'Untrusted display name', request_wire_id: wire });
 };
 // A history sender: its principal CID (also the legacy `id`) and its identity name.
 const sender = (address) => {
   const at = address.lastIndexOf('@');
-  return { id: address.slice(at + 1), principalCid: address.slice(at + 1), name: address.slice(0, at) };
+  return { id: address.slice(at + 1), identity: address.slice(0, at), name: 'Untrusted display name', address };
 };
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
 const HTML = readFileSync(new URL('../examples/widget-choice.html', import.meta.url), 'utf8');
@@ -630,8 +630,7 @@ try {
     assert.equal(t.of('sendWidget').length, 1);
     const results = daemon.filter((c) => c.method === 'sendCommandResult');
     assert.equal(results.length, 1);
-    // The result goes back to the commanding agent (by address, or by its principal CID while that is unambiguous).
-    assert.ok([AGENT_A, sender(AGENT_A).principalCid].includes(results[0].args.contact), results[0].args.contact);
+    assert.equal(results[0].args.contact, AGENT_A);
     assert.equal(results[0].args.reply_to_wire_id, 'c1');
     assert.equal(results[0].args.outcome.ok, true);
     assert.equal(results[0].args.outcome.result.status, 'sent');

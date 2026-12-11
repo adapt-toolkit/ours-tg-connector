@@ -301,13 +301,9 @@ export interface WidgetRouteView {
   peer: string; // the bound proxy agent's address `name@<principal CID>`, '' while unbound
 }
 
-// The command sender's address. `sender_cid` is the sender's principal CID from the
-// received envelope and `sender_name` its identity name; the daemon only delivers a
-// command from a contact row (local identity, sender principal CID, sender name),
-// so the pair is the authenticated contact. A CID alone is not: several identities
-// can share one principal.
+// The SDK authenticates the sender's Principal CID and identity name.
 export function senderAddress(ctx: Readonly<CommandContext>): string {
-  return ctx.sender_cid && ctx.sender_name ? `${ctx.sender_name}@${ctx.sender_cid}` : '';
+  return ctx.sender_cid && ctx.sender_identity ? `${ctx.sender_identity}@${ctx.sender_cid}` : '';
 }
 
 export interface WidgetTelegram {

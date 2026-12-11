@@ -564,12 +564,7 @@ function watchRoute(conn: Connection): void {
             // The event only triggers a re-evaluation: the binding comes from the
             // authenticated contact list (exactly one contact), never from this
             // payload, and an existing binding is never replaced.
-            const name = String(ev.from ?? ev.name ?? '');
-            const cid = String(ev.container_id ?? ev.cid ?? '');
-            log(`[${cfg.name}] contact added: "${name}" (${cid})`);
             await conn.bindProxy(event);
-          } else if (event === 'contact_restored') {
-            log(`[${cfg.name}] contact "${String(ev.from ?? '')}" restored (re-keyed)`);
           }
         } catch (err) {
           // One bad event must not tear the stream down.
@@ -628,7 +623,7 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
     targets.push(peerAddress(cfg));
   } else {
     try {
-      for (const c of (await client.listContacts()).contacts) targets.push(peerAddress({ peerCid: c.principalCid, peerName: c.name }));
+      for (const c of (await client.listContacts()).contacts) targets.push(peerAddress({ peerCid: c.principalCid, peerName: c.remote }));
     } catch (err) {
       log(`[${cfg.name}] list_contacts failed:`, String(err));
     }
@@ -662,8 +657,7 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
           mime: meta.mime,
           ...(replyToWireId ? { reply_to_wire_id: replyToWireId } : {}),
         });
-        // Only a sent outcome carries `wire_id`; refused/migrating/deferred did
-        // not deliver the file and have nothing to reference.
+        // Reference only a file the daemon accepted for delivery.
         fileWireId = 'wire_id' in r ? r.wire_id : undefined;
         if (!fileWireId) fileFailure = { error: `file not sent (${r.kind})` };
         if (fileWireId && m.message_id > 0) {
@@ -693,7 +687,7 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
         text: body,
         ...(replyToWireId ? { reply_to_wire_id: replyToWireId } : {}),
       });
-      const wireId = 'wire_id' in sent ? sent.wire_id : ('wireId' in sent ? sent.wireId : '');
+      const wireId = sent.kind === 'refused' ? undefined : sent.wireId;
       if (wireId && m.message_id > 0) {
         conn.map.record(wireId, {
           chatId: String(m.chat_id), messageId: m.message_id, contactCid: target, direction: 'inbound',
@@ -701,9 +695,6 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
       }
       if ('history_stored' in sent && !sent.history_stored) {
         log(`[${cfg.name}] sent message ${wireId || '<unknown>'} but daemon history storage failed`);
-      }
-      if (sent.kind === 'deferred') {
-        log(`[${cfg.name}] message to ${target} queued — contact restore in progress (${sent.queued} queued)`);
       }
     } catch (err) {
       log(`[${cfg.name}] send_message to ${target} failed:`, String(err));
@@ -715,6 +706,12 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
 // agent → Telegram: pull freshly-received messages out of the route's packet and
 // deliver each body to its chat (and topic, if pinned). Triggered by the
 // message_received notify.
+async function routeSenders(conn: Connection): Promise<Set<string>> {
+  const bound = peerAddress(conn.cfg);
+  if (bound) return new Set([bound]);
+  return new Set((await conn.client.listContacts()).contacts.map((contact) => contact.address));
+}
+
 async function forwardToTelegram(conn: Connection): Promise<void> {
   const { client, cfg, bot } = conn;
   const target = deliveryTarget(cfg.chatId, cfg.threadId, conn.lastChat);
@@ -726,7 +723,9 @@ async function forwardToTelegram(conn: Connection): Promise<void> {
     return;
   }
   try {
+    const allowed = await routeSenders(conn);
     await drainHistoryMessages(client, async (m) => {
+      if (!allowed.has(m.from.address)) return;
       const row = m.reply_to ? conn.map.get(m.reply_to.wire_id) : undefined;
       const replyToMessageId = row && row.chatId === String(target.chatId) ? row.messageId : undefined;
       if (m.reply_to && replyToMessageId === undefined) {
@@ -738,7 +737,7 @@ async function forwardToTelegram(conn: Connection): Promise<void> {
       });
       if (m.wire_id && ids[0] > 0) {
         conn.map.record(m.wire_id, {
-          chatId: String(target.chatId), messageId: ids[0], contactCid: m.from.id, direction: 'outbound',
+          chatId: String(target.chatId), messageId: ids[0], contactCid: m.from.address, direction: 'outbound',
         });
       }
     });
@@ -761,7 +760,9 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
     return;
   }
   try {
+    const allowed = await routeSenders(conn);
     await drainHistoryFiles(client, async (f, bytes) => {
+      if (!allowed.has(f.from.address)) return;
       if (bytes.length > CONFIG.outboundFileMaxBytes) {
         log(`[${cfg.name}] file #${f.file_id} "${f.filename}" (${bytes.length} B) exceeds the ${CONFIG.outboundFileMaxBytes}-byte upload cap — skipping`);
         return;
@@ -778,7 +779,7 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
       );
       if (f.wire_id && messageId > 0) {
         conn.map.record(f.wire_id, {
-          chatId: String(target.chatId), messageId, contactCid: f.from.id, direction: 'outbound',
+          chatId: String(target.chatId), messageId, contactCid: f.from.address, direction: 'outbound',
         });
       }
     });
@@ -1224,7 +1225,7 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
   let cid: string | null = null;
   try {
     contacts = (await conn.client.listContacts()).contacts.map((c) => ({
-      name: c.name, cid: c.principalCid, address: peerAddress({ peerCid: c.principalCid, peerName: c.name }),
+      name: c.name, cid: c.principalCid, address: c.address,
     }));
     cid = (await conn.client.currentIdentity()).principalCid;
   } catch (err) {
@@ -1376,11 +1377,6 @@ function startControlServer(): void {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
-
-// The contact-restore retry timer went with contactRestoreSweep — the daemon
-// runs its own sweep, and a second one here would be a client retrying repairs
-// on a session it does not hold. The 'contact_restored' notify is observability
-// now (see watchRoute), not a trigger.
 
 // ----- startup ----------------------------------------------------------------
 async function main(): Promise<void> {

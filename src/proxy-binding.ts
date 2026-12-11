@@ -22,7 +22,7 @@ export const CONTAINER_ID = /^[0-9A-F]{64}$/;
 /** A remote address: the peer principal CID and the peer identity name. */
 export interface PeerAddress { peerCid: string; peerName: string }
 /** The fields of a daemon contact row the binder reads: the remote identity name and its principal CID. */
-export interface ProxyContact { name: string; principalCid: string }
+export interface ProxyContact { remote: string; principalCid: string }
 
 /** `name@<principal CID>` for a bound peer, '' while unbound. */
 export function peerAddress(peer: Partial<PeerAddress> | null | undefined): string {
@@ -59,11 +59,11 @@ export function makeProxyBinder(deps: ProxyBindingDeps): (reason: string) => Pro
     }
     const [only] = contacts;
     if (typeof only.principalCid !== 'string' || !CONTAINER_ID.test(only.principalCid)
-      || typeof only.name !== 'string' || !only.name) {
+      || typeof only.remote !== 'string' || !only.remote) {
       deps.log(`proxy agent not bound (${reason}): the only contact has a malformed address`);
       return 'invalid';
     }
-    const peer: PeerAddress = { peerCid: only.principalCid, peerName: only.name };
+    const peer: PeerAddress = { peerCid: only.principalCid, peerName: only.remote };
     try {
       deps.persist(peer);
     } catch (err) {

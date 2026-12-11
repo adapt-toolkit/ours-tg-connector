@@ -8,7 +8,7 @@ const A = 'A'.repeat(64);
 const B = 'B'.repeat(64);
 const C = 'C'.repeat(64);
 // A contact row: the remote identity name and its principal CID. The binding is the address name@CID.
-const contact = (cid, name = cid.slice(0, 1)) => ({ name, principalCid: cid });
+const contact = (cid, name = cid.slice(0, 1)) => ({ name: 'Display alias', remote: name, principalCid: cid });
 const at = (cid, name = cid.slice(0, 1)) => `${name}@${cid}`;
 
 // A fake route: in-memory binding address plus a "disk" copy, a scripted contact list.
@@ -192,7 +192,7 @@ await check('two contacts in one peer principal are two contacts: ambiguous, nev
 
 await check('a contact without an identity name is refused', async () => {
   for (const name of ['', undefined, 7]) {
-    const r = route({ contacts: [{ name, principalCid: A }] });
+    const r = route({ contacts: [{ name: 'Alias', remote: name, principalCid: A }] });
     assert.equal(await r.bind('restore'), 'invalid', JSON.stringify(name));
     assert.equal(r.state.mem, '');
   }

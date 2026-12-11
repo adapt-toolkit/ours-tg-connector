@@ -1,10 +1,11 @@
+import type { HistoryMessage } from '@ours.network/sdk';
 import type { ReceiptState } from './receipts';
 
 export interface ReceiptHistoryItem {
   wire_id: string;
   peer: { id: string; name: string };
   direction: 'in' | 'out';
-  delivery_state: 'sent' | 'delivered' | 'read' | null;
+  delivery_state: HistoryMessage['delivery_state'];
 }
 
 export interface ReceiptHistoryClient {

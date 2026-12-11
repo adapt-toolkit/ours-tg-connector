@@ -190,23 +190,21 @@ try {
   const other = await makeAgent('OtherAgent');
   const late = await makeAgent('LateAgent');
 
-  // 1. A new route. The released daemon announces an accepted invite only as a
-  //    human notification (no typed contact event), so the route stays unbound
-  //    until a trigger reads the contact list: here, the agent's first command.
+  // 1. Each accepted invitation triggers binding from the complete contact list.
   const owner = await createRoute(connector, 'owner-dm', '101');
   const shared = await createRoute(connector, 'shared-dm', '202');
   await connect(pa, owner);
   await connect(linda, shared);
-  await sleep(300);
-  assert.equal(readMeta('owner-dm').peerCid, '', 'no binding from the contact notification alone');
-  assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'first command binds the sole contact and passes');
+  await waitFor('named contact becomes the bound proxy', () => readMeta('owner-dm').peerName === pa.name);
+  assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'the bound contact passes');
   assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
-  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(command\): "PersonalAssistant"/);
+  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(contact_accepted\): PersonalAssistant@/);
 
   // 2. Offline: make owner-dm legacy (binding cleared), give shared-dm a second
   //    contact (ambiguous), and keep invites for later contacts.
   keep(connector); await connector.stop();
   clearBinding('owner-dm');
+  clearBinding('shared-dm');
   await connectWith(other, shared, await extraInvite('shared-dm'));
   const lateSharedInvite = await extraInvite('shared-dm');
   const otherOwnerInvite = await extraInvite('owner-dm');
@@ -234,7 +232,7 @@ try {
   await waitForConnector(connector, 2, 'restart restoring legacy routes');
   await waitFor('both routes restored', () =>
     connector.output.includes('[owner-dm] route restored') && connector.output.includes('[shared-dm] route restored') ? true : undefined);
-  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(restore\): "PersonalAssistant"/);
+  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(restore\): PersonalAssistant@/);
   assert.match(connector.output, /\[shared-dm\] proxy agent not bound \(restore\): the route has 2 contacts/);
   const ownerAfter = readMeta('owner-dm');
   assert.deepEqual([ownerAfter.peerCid, ownerAfter.peerName], [pa.cid, pa.name]);
