@@ -17,6 +17,8 @@
 // missing reaction does NOT mean the message failed to arrive, and a Telegram
 // refusal on a reaction must never touch message delivery.
 
+import { CONTAINER_ID, peerAddress } from './proxy-binding';
+
 // ----- Telegram's allowed reaction emoji -------------------------------------
 // A bot may only react with an emoji from Telegram's fixed list. Encoded here so
 // a bad `/emoji` setting is refused BEFORE it is persisted, with the valid set in
@@ -89,6 +91,17 @@ export function normalizeSettings(raw: unknown, now: string): ConnectionReceiptS
 }
 
 // ----- monotonic receipt state ------------------------------------------------
+export function receiptNotification(event: Record<string, unknown>) {
+  const { sender_id, sender_identity, kind, wire_ids } = event;
+  const cid = typeof sender_id === 'string' ? sender_id.toUpperCase() : '';
+  if (!CONTAINER_ID.test(cid)
+    || typeof sender_identity !== 'string' || !sender_identity
+    || (kind !== 'delivered' && kind !== 'read')
+    || !Array.isArray(wire_ids) || !wire_ids.length
+    || !wire_ids.every((id): id is string => typeof id === 'string' && id.length > 0)) return null;
+  return { address: peerAddress({ peerCid: cid, peerName: sender_identity }), kind, wireIds: wire_ids } as const;
+}
+
 export type ReceiptState = 'sent' | 'delivered' | 'read';
 
 const RECEIPT_RANK: Record<string, number> = { unknown: 0, sent: 1, delivered: 2, read: 3 };

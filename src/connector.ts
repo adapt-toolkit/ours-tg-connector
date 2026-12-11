@@ -97,6 +97,7 @@ import {
   formatHelp,
   formatStatus,
   parseReceiptCommand,
+  receiptNotification,
   telegramCommandList,
   type ReceiptState,
 } from './receipts';
@@ -549,12 +550,9 @@ function watchRoute(conn: Connection): void {
           } else if (event === 'file_received') {
             await conn.drainFiles();
           } else if (event === 'receipt_received') {
-            const kind = ev.kind === 'delivered' || ev.kind === 'read' ? ev.kind : null;
-            const wireIds = Array.isArray(ev.wire_ids)
-              ? ev.wire_ids.filter((v): v is string => typeof v === 'string' && v.length > 0)
-              : [];
-            if (kind && wireIds.length) {
-              await applyReceiptReactions(conn, kind, wireIds);
+            const receipt = receiptNotification(ev);
+            if (receipt) {
+              await applyReceiptReactions(conn, receipt.address, receipt.kind, receipt.wireIds);
             } else {
               await conn.syncReceipts();
             }
@@ -788,19 +786,19 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
   }
 }
 
-// Receipt reactions follow the route's receipt settings, which are keyed by the bound proxy agent's
-// address (or the route-wide bucket while unbound). The wire ids identify the Telegram messages.
+// Receipt settings and retained message rows both belong to the authenticated peer.
 async function applyReceiptReactions(
   conn: Connection,
+  address: string,
   kind: ReceiptState,
   wireIds: string[],
 ): Promise<void> {
-  const settings = conn.map.settingsFor(peerAddress(conn.cfg));
+  const settings = conn.map.settingsFor(address);
   if (!settings.receiptsEnabled) return;
   const emoji = emojiFor(kind, settings);
   if (!emoji) return;
   for (const wireId of wireIds) {
-    const row = conn.map.applyReceipt(wireId, kind);
+    const row = conn.map.applyReceipt(wireId, kind, address);
     if (!row) continue;
     try {
       await conn.bot.tg.setMessageReaction(row.chatId, row.messageId, emoji);
@@ -811,12 +809,12 @@ async function applyReceiptReactions(
 }
 
 async function syncReceiptHistory(conn: Connection): Promise<void> {
-  const retained = new Set(conn.map.entries('inbound').map(([wireId]) => wireId));
+  const retained = new Map(conn.map.entries('inbound').map(([wireId, row]) => [wireId, row.contactCid]));
   try {
     await reconcileReceiptHistory(
       conn.client,
       retained,
-      (kind, wireIds) => applyReceiptReactions(conn, kind, wireIds),
+      (address, kind, wireIds) => applyReceiptReactions(conn, address, kind, wireIds),
     );
   } catch (err) {
     log(`[${conn.cfg.name}] receipt history reconciliation failed:`, String(err));

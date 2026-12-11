@@ -4,6 +4,8 @@ import { reconcileReceiptHistory } from '../src/history-receipts.ts';
 
 console.log('=== receipt catch-up follows newest-first history cursors ===');
 {
+  const principal = 'A'.repeat(64);
+  const address = `Agent@${principal}`;
   const calls = [];
   const client = {
     async listHistory(input) {
@@ -12,7 +14,7 @@ console.log('=== receipt catch-up follows newest-first history cursors ===');
         return {
           items: Array.from({ length: 200 }, (_, i) => ({
             wire_id: `new-${i}`,
-            peer: { id: 'agent', name: 'Agent' },
+            peer: { address },
             direction: 'out',
             delivery_state: 'sent',
           })),
@@ -21,8 +23,13 @@ console.log('=== receipt catch-up follows newest-first history cursors ===');
       }
       return {
         items: [{
+          wire_id: 'different-recipient',
+          peer: { address: `agent@${principal}` },
+          direction: 'out',
+          delivery_state: 'read',
+        }, {
           wire_id: 'retained-old',
-          peer: { id: 'agent-cid', name: 'Agent' },
+          peer: { address },
           direction: 'out',
           delivery_state: 'read',
         }],
@@ -33,15 +40,15 @@ console.log('=== receipt catch-up follows newest-first history cursors ===');
   const applied = [];
   const count = await reconcileReceiptHistory(
     client,
-    new Set(['retained-old']),
-    async (kind, wires) => { applied.push({ kind, wires }); },
+    new Map([['retained-old', address], ['different-recipient', address]]),
+    async (peer, kind, wires) => { applied.push({ peer, kind, wires }); },
   );
   assert.equal(count, 1);
   assert.deepEqual(calls, [
     { direction: 'out', limit: 200 },
     { direction: 'out', limit: 200, before_seq: 50 },
   ]);
-  assert.deepEqual(applied, [{ kind: 'read', wires: ['retained-old'] }]);
+  assert.deepEqual(applied, [{ peer: address, kind: 'read', wires: ['retained-old'] }]);
 }
 
 console.log('history receipt reconciliation OK');

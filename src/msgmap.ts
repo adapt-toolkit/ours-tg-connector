@@ -40,7 +40,7 @@ export const MAX_ROWS = 4000;
 export interface MessageRow {
   chatId: string; // string, so a large/negative Telegram id never loses precision
   messageId: number;
-  contactCid: string; // informational: the contact address (inbound) or sender CID (outbound); never read back
+  contactCid: string; // retained name@principal CID of the peer at send time
   direction: 'inbound' | 'outbound';
   receiptState: ReceiptState;
   createdAt: string; // ISO-8601
@@ -199,9 +199,9 @@ export class MessageMap {
   // Only INBOUND rows can be confirmed: a receipt covers a message WE sent over
   // ours, which is a Telegram message forwarded to the agent. An outbound row is a
   // message the agent sent to us — we emit receipts for those, never receive them.
-  applyReceipt(wireId: string, kind: ReceiptState): MessageRow | null {
+  applyReceipt(wireId: string, kind: ReceiptState, address: string): MessageRow | null {
     const row = this.data.messages[wireId];
-    if (!row || row.direction !== 'inbound') return null;
+    if (!address || !row || row.direction !== 'inbound' || row.contactCid !== address) return null;
     if (!isReceiptUpgrade(row.receiptState, kind)) return null;
     row.receiptState = kind;
     this.persist();
