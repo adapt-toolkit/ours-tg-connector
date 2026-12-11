@@ -12,12 +12,15 @@ type Operations = {
   createConnection(route: Route): Promise<{ cid: string; invite: string; botUsername: string }>;
 };
 
-function privateJson(path: string): unknown | undefined {
+// Provision input/output must be an owned regular file (not a symlink or another
+// user's file). Permission bits are NOT validated: a readable 0644/0664 file is
+// accepted (Owner M1 — no file-mode refusal).
+function ownedJson(path: string): unknown | undefined {
   let info;
   try { info = lstatSync(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
-  if (!info.isFile() || (info.mode & 0o077) !== 0 ||
-      (process.getuid && info.uid !== process.getuid())) throw new Error('Provision files must be private, owned regular files');
+  if (!info.isFile() ||
+      (process.getuid && info.uid !== process.getuid())) throw new Error('Provision files must be owned regular files');
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 function object(value: unknown, keys: string[]): Record<string, unknown> {
@@ -32,7 +35,7 @@ function text(value: unknown, required = false): string {
 }
 
 export async function applyProvision(stateDir: string, operations: Operations): Promise<boolean> {
-  const input = privateJson(join(stateDir, 'provision.json'));
+  const input = ownedJson(join(stateDir, 'provision.json'));
   if (input === undefined) return false;
   const doc = object(input, ['bots', 'connections']);
   if (!Array.isArray(doc.bots) || !Array.isArray(doc.connections)) throw new Error('Telegram provision arrays are required');
@@ -67,7 +70,7 @@ export async function applyProvision(stateDir: string, operations: Operations): 
     }
   }
   const outputPath = join(stateDir, 'provision-output.json');
-  const output = (privateJson(outputPath) ?? { version: 1, connections: [] }) as {
+  const output = (ownedJson(outputPath) ?? { version: 1, connections: [] }) as {
     version: number; connections: Array<{ name: string; result: unknown }>;
   };
   if (output?.version !== 1 || !Array.isArray(output.connections)) throw new Error('Existing Telegram provision output is malformed');
