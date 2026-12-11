@@ -19,17 +19,17 @@ export interface IncomingMessageRef {
 
 export interface HistoryMessageItem extends IncomingMessageRef {
   msg_id: number;
-  from: { id: string; name: string };
+  from: { id: string; name: string; address: string };
   direction: 'in' | 'out';
   text: string;
   body: string;
-  inbox_state: 'pending_introduction' | 'unread' | 'read';
+  inbox_state: 'unread' | 'read' | null;
   reply_to: { wire_id: string; sentence?: number } | null;
 }
 
 export interface IncomingFileItem extends IncomingMessageRef {
   file_id: number;
-  from: { id: string; name: string };
+  from: { id: string; name: string; address: string };
   filename: string;
   mime: string;
   byte_length: number;

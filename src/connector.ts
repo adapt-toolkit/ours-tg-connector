@@ -49,7 +49,7 @@ import { applyProvision } from './provision.js';
 //   STATE_DIR/bots.json          { name: { name, token, username, createdAt } }
 //   STATE_DIR/<route-name>/connection.json
 //                                { botName, chatId, threadId, bio, label,
-//                                  peerCid, leaseToken, ... }
+//                                  peerCid, peerName, leaseToken, ... }
 //
 // identity.key and state_data.bin ARE GONE. The daemon owns identity material and
 // packet state; this process holds nothing an attacker would want except the
@@ -97,13 +97,14 @@ import {
   formatHelp,
   formatStatus,
   parseReceiptCommand,
+  receiptNotification,
   telegramCommandList,
   type ReceiptState,
 } from './receipts';
 import { drainMessages as drainHistoryMessages, drainFiles as drainHistoryFiles } from './history-delivery';
 import { reconcileReceiptHistory } from './history-receipts';
 import { singleFlight, type SingleFlight } from './single-flight';
-import { makeProxyBinder, type BindOutcome } from './proxy-binding';
+import { makeProxyBinder, peerAddress, type BindOutcome } from './proxy-binding';
 
 const CONFIG = loadConfig();
 const STATE_DIR = CONFIG.stateDir;
@@ -130,7 +131,10 @@ interface ConnectionFile {
   bio: string; // group/topic context set on the identity (embedded in its invite, read by the agent)
   payloadMode: PayloadMode; // envelope preserves Telegram metadata; plain forwards DM text directly
   deniedMessage: string; // reply sent to a non-routed chat when the bot serves exactly one route
-  peerCid: string; // the proxy agent's container id once it accepts the invite ('' until then)
+  // The proxy agent's address once it accepts the invite ('' until then): its principal CID and its identity
+  // name. Several identities can share one principal CID, so both fields identify the agent.
+  peerCid: string;
+  peerName: string;
   // Persisted owner ID: stable across reconnect/restart until terminal release.
   // Cleared only after acknowledged release; absent legacy records mint on restore.
   leaseToken?: string;
@@ -192,14 +196,14 @@ function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bo
     drainFiles: singleFlight(() => forwardFilesToTelegram(conn)),
     syncReceipts: singleFlight(() => syncReceiptHistory(conn)),
     bindProxy: makeProxyBinder({
-      current: () => cfg.peerCid,
+      current: () => peerAddress(cfg),
       listContacts: async () => (await client.listContacts()).contacts,
-      persist: (peerCid) => writeMeta(dir, { ...cfg, peerCid }),
-      commit: (peerCid) => { cfg.peerCid = peerCid; },
+      persist: (peer) => writeMeta(dir, { ...cfg, ...peer }),
+      commit: (peer) => { cfg.peerCid = peer.peerCid; cfg.peerName = peer.peerName; },
       log: (m) => log(`[${cfg.name}] ${m}`),
     }),
     widgets: {
-      route: () => ({ name: cfg.name, chatId: cfg.chatId, threadId: cfg.threadId, peerCid: cfg.peerCid }),
+      route: () => ({ name: cfg.name, chatId: cfg.chatId, threadId: cfg.threadId, peer: peerAddress(cfg) }),
       tg: bot.tg,
       store: new WidgetStore(dir, (m) => log(`[${cfg.name}] ${m}`)),
       log: (m) => log(m),
@@ -546,28 +550,19 @@ function watchRoute(conn: Connection): void {
           } else if (event === 'file_received') {
             await conn.drainFiles();
           } else if (event === 'receipt_received') {
-            const senderCid = typeof ev.sender_id === 'string' ? ev.sender_id : '';
-            const kind = ev.kind === 'delivered' || ev.kind === 'read' ? ev.kind : null;
-            const wireIds = Array.isArray(ev.wire_ids)
-              ? ev.wire_ids.filter((v): v is string => typeof v === 'string' && v.length > 0)
-              : [];
-            if (senderCid && kind && wireIds.length) {
-              await applyReceiptReactions(conn, senderCid, kind, wireIds);
+            const receipt = receiptNotification(ev);
+            if (receipt) {
+              await applyReceiptReactions(conn, receipt.address, receipt.kind, receipt.wireIds);
             } else {
               await conn.syncReceipts();
             }
           } else if (event === 'sync_required') {
             await Promise.all([conn.drainMessages(), conn.drainFiles(), conn.syncReceipts()]);
-          } else if (event === 'contact_accepted' || event === 'sibling_contact_added' || event === 'local_contact_added') {
+          } else if (event === 'contact_accepted') {
             // The event only triggers a re-evaluation: the binding comes from the
             // authenticated contact list (exactly one contact), never from this
             // payload, and an existing binding is never replaced.
-            const name = String(ev.from ?? ev.name ?? '');
-            const cid = String(ev.container_id ?? ev.cid ?? '');
-            log(`[${cfg.name}] contact added: "${name}" (${cid})`);
             await conn.bindProxy(event);
-          } else if (event === 'contact_restored') {
-            log(`[${cfg.name}] contact "${String(ev.from ?? '')}" restored (re-keyed)`);
           }
         } catch (err) {
           // One bad event must not tear the stream down.
@@ -619,12 +614,14 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
   // transcribed AND the operator did not ask to keep the audio.
   const sendAudio = !!(resolved?.ok) && !(transcription?.status === 'ok' && !CONFIG.forwardVoiceAudio);
 
+  // Contacts are addressed as `name@<principal CID>`: a bare CID would be ambiguous once the
+  // peer principal holds several of this route's contacts.
   const targets: string[] = [];
-  if (cfg.peerCid) {
-    targets.push(cfg.peerCid);
+  if (peerAddress(cfg)) {
+    targets.push(peerAddress(cfg));
   } else {
     try {
-      for (const c of (await client.listContacts()).contacts) targets.push(c.container_id);
+      for (const c of (await client.listContacts()).contacts) targets.push(peerAddress({ peerCid: c.principalCid, peerName: c.remote }));
     } catch (err) {
       log(`[${cfg.name}] list_contacts failed:`, String(err));
     }
@@ -658,8 +655,7 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
           mime: meta.mime,
           ...(replyToWireId ? { reply_to_wire_id: replyToWireId } : {}),
         });
-        // Only a sent outcome carries `wire_id`; refused/migrating/deferred did
-        // not deliver the file and have nothing to reference.
+        // Reference only a file the daemon accepted for delivery.
         fileWireId = 'wire_id' in r ? r.wire_id : undefined;
         if (!fileWireId) fileFailure = { error: `file not sent (${r.kind})` };
         if (fileWireId && m.message_id > 0) {
@@ -689,7 +685,7 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
         text: body,
         ...(replyToWireId ? { reply_to_wire_id: replyToWireId } : {}),
       });
-      const wireId = 'wire_id' in sent ? sent.wire_id : ('wireId' in sent ? sent.wireId : '');
+      const wireId = sent.kind === 'refused' ? undefined : sent.wireId;
       if (wireId && m.message_id > 0) {
         conn.map.record(wireId, {
           chatId: String(m.chat_id), messageId: m.message_id, contactCid: target, direction: 'inbound',
@@ -697,9 +693,6 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
       }
       if ('history_stored' in sent && !sent.history_stored) {
         log(`[${cfg.name}] sent message ${wireId || '<unknown>'} but daemon history storage failed`);
-      }
-      if (sent.kind === 'deferred') {
-        log(`[${cfg.name}] message to ${target} queued — contact restore in progress (${sent.queued} queued)`);
       }
     } catch (err) {
       log(`[${cfg.name}] send_message to ${target} failed:`, String(err));
@@ -711,6 +704,12 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
 // agent → Telegram: pull freshly-received messages out of the route's packet and
 // deliver each body to its chat (and topic, if pinned). Triggered by the
 // message_received notify.
+async function routeSenders(conn: Connection): Promise<Set<string>> {
+  const bound = peerAddress(conn.cfg);
+  if (bound) return new Set([bound]);
+  return new Set((await conn.client.listContacts()).contacts.map((contact) => contact.address));
+}
+
 async function forwardToTelegram(conn: Connection): Promise<void> {
   const { client, cfg, bot } = conn;
   const target = deliveryTarget(cfg.chatId, cfg.threadId, conn.lastChat);
@@ -722,7 +721,9 @@ async function forwardToTelegram(conn: Connection): Promise<void> {
     return;
   }
   try {
+    const allowed = await routeSenders(conn);
     await drainHistoryMessages(client, async (m) => {
+      if (!allowed.has(m.from.address)) return;
       const row = m.reply_to ? conn.map.get(m.reply_to.wire_id) : undefined;
       const replyToMessageId = row && row.chatId === String(target.chatId) ? row.messageId : undefined;
       if (m.reply_to && replyToMessageId === undefined) {
@@ -734,7 +735,7 @@ async function forwardToTelegram(conn: Connection): Promise<void> {
       });
       if (m.wire_id && ids[0] > 0) {
         conn.map.record(m.wire_id, {
-          chatId: String(target.chatId), messageId: ids[0], contactCid: m.from.id, direction: 'outbound',
+          chatId: String(target.chatId), messageId: ids[0], contactCid: m.from.address, direction: 'outbound',
         });
       }
     });
@@ -757,7 +758,9 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
     return;
   }
   try {
+    const allowed = await routeSenders(conn);
     await drainHistoryFiles(client, async (f, bytes) => {
+      if (!allowed.has(f.from.address)) return;
       if (bytes.length > CONFIG.outboundFileMaxBytes) {
         log(`[${cfg.name}] file #${f.file_id} "${f.filename}" (${bytes.length} B) exceeds the ${CONFIG.outboundFileMaxBytes}-byte upload cap — skipping`);
         return;
@@ -774,7 +777,7 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
       );
       if (f.wire_id && messageId > 0) {
         conn.map.record(f.wire_id, {
-          chatId: String(target.chatId), messageId, contactCid: f.from.id, direction: 'outbound',
+          chatId: String(target.chatId), messageId, contactCid: f.from.address, direction: 'outbound',
         });
       }
     });
@@ -783,18 +786,19 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
   }
 }
 
+// Receipt settings and retained message rows both belong to the authenticated peer.
 async function applyReceiptReactions(
   conn: Connection,
-  senderCid: string,
+  address: string,
   kind: ReceiptState,
   wireIds: string[],
 ): Promise<void> {
-  const settings = conn.map.settingsFor(senderCid || conn.cfg.peerCid);
+  const settings = conn.map.settingsFor(address);
   if (!settings.receiptsEnabled) return;
   const emoji = emojiFor(kind, settings);
   if (!emoji) return;
   for (const wireId of wireIds) {
-    const row = conn.map.applyReceipt(wireId, kind);
+    const row = conn.map.applyReceipt(wireId, kind, address);
     if (!row) continue;
     try {
       await conn.bot.tg.setMessageReaction(row.chatId, row.messageId, emoji);
@@ -805,12 +809,12 @@ async function applyReceiptReactions(
 }
 
 async function syncReceiptHistory(conn: Connection): Promise<void> {
-  const retained = new Set(conn.map.entries('inbound').map(([wireId]) => wireId));
+  const retained = new Map(conn.map.entries('inbound').map(([wireId, row]) => [wireId, row.contactCid]));
   try {
     await reconcileReceiptHistory(
       conn.client,
       retained,
-      (senderCid, kind, wireIds) => applyReceiptReactions(conn, senderCid, kind, wireIds),
+      (address, kind, wireIds) => applyReceiptReactions(conn, address, kind, wireIds),
     );
   } catch (err) {
     log(`[${conn.cfg.name}] receipt history reconciliation failed:`, String(err));
@@ -829,7 +833,7 @@ async function handleConnectorCommand(bot: Bot, conn: Connection | null, m: Tele
     }
     return true;
   }
-  const cid = conn.cfg.peerCid;
+  const cid = peerAddress(conn.cfg);
   let reply: string;
   switch (cmd.kind) {
     case 'help':
@@ -950,7 +954,7 @@ async function createConnection(args: {
   label: string;
   bio: string;
   payloadMode: PayloadMode;
-}): Promise<{ cid: string; invite: string; botUsername: string }> {
+}): Promise<{ cid: string; address: string; invite: string; botUsername: string }> {
   const bot = bots.get(args.botName);
   if (!bot) throw new Error(`no bot named "${args.botName}" — register it with add_bot`);
   let conn: Connection | null = null;
@@ -973,6 +977,7 @@ async function createConnection(args: {
       payloadMode: args.payloadMode,
       deniedMessage: DEFAULT_DENIED,
       peerCid: '',
+      peerName: '',
       // Minted once, here, and persisted. See ConnectionFile.leaseToken.
       leaseToken: randomBytes(24).toString('hex'),
       createdAt: new Date().toISOString(),
@@ -983,12 +988,10 @@ async function createConnection(args: {
     const conflict = registerRoute(conn);
     if (conflict) throw new Error(conflict);
 
-    // The daemon mints the identity, names it and binds it to THIS route's
-    // session. exposeLocal is false: a route identity is reached by invite, not
-    // by the host contact book.
-    const made = await client.createIdentity({
-      name: args.name, bio: args.bio, exposeLocal: false, localAutoAccept: true,
-    });
+    // The daemon creates the identity (actor type `application`) in its default
+    // principal, names it and binds it to THIS route's session. A route identity
+    // is reached by invite.
+    const made = await client.createIdentity({ name: args.name, type: 'application', bio: args.bio });
     identityCreated = true;
     ownedIdentityNames.add(args.name);
     daemonIdentityNames.add(args.name);
@@ -1001,7 +1004,10 @@ async function createConnection(args: {
     const invite = await client.generateInvite({});
     const key = isCatchAll(cfg.chatId) ? 'any chat' : chatKey(cfg.chatId, cfg.threadId || undefined);
     log(`[${args.name}] route created (bot ${botLabel(bot)}, ${key})`);
-    return { cid: made.info.cid, invite: invite.blob, botUsername: bot.username };
+    return {
+      cid: made.info.principalCid, address: `${args.name}@${made.info.principalCid}`,
+      invite: invite.blob, botUsername: bot.username,
+    };
   } catch (err) {
     // Roll back a completed create so a normal retry with the same name works.
     // A hard process crash between createIdentity and writeMeta can leave a
@@ -1213,11 +1219,13 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
   // Contacts are read from the daemon. The monitoring/control-plane fields this
   // used to report — controlPlaneCid, bound — are gone with messenger
   // manageability; nothing reports them because nothing can be bound any more.
-  let contacts: { name: string; cid: string }[] = [];
+  let contacts: { name: string; cid: string; address: string }[] = [];
   let cid: string | null = null;
   try {
-    contacts = (await conn.client.listContacts()).contacts.map((c) => ({ name: c.name, cid: c.container_id }));
-    cid = (await conn.client.currentIdentity()).cid;
+    contacts = (await conn.client.listContacts()).contacts.map((c) => ({
+      name: c.name, cid: c.principalCid, address: c.address,
+    }));
+    cid = (await conn.client.currentIdentity()).principalCid;
   } catch (err) {
     log(`[${conn.cfg.name}] reading route state from the daemon failed:`, String(err));
   }
@@ -1233,6 +1241,8 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
     payloadMode: conn.cfg.payloadMode,
     deniedMessage: conn.cfg.deniedMessage || DEFAULT_DENIED,
     peerCid: conn.cfg.peerCid || null,
+    peerName: conn.cfg.peerName || null,
+    peer: peerAddress(conn.cfg) || null,
     contacts,
     createdAt: conn.cfg.createdAt,
   };
@@ -1365,11 +1375,6 @@ function startControlServer(): void {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
-
-// The contact-restore retry timer went with contactRestoreSweep — the daemon
-// runs its own sweep, and a second one here would be a client retrying repairs
-// on a session it does not hold. The 'contact_restored' notify is observability
-// now (see watchRoute), not a trigger.
 
 // ----- startup ----------------------------------------------------------------
 async function main(): Promise<void> {

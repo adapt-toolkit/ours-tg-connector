@@ -100,29 +100,35 @@ async function createRoute(run, name, chatId) {
   });
   const created = await response.json();
   assert.equal(response.status, 201, `route creation failed: ${JSON.stringify(created)}\n${run.output}`);
-  return created;
+  return { ...created, name };
 }
 
 const metaPath = (route) => join(TG_STATE, route, 'connection.json');
 const readMeta = (route) => JSON.parse(readFileSync(metaPath(route), 'utf8'));
-const withoutPeer = ({ peerCid, ...rest }) => rest;
+const withoutPeer = ({ peerCid, peerName, ...rest }) => rest;
 function clearBinding(route) {
   const meta = readMeta(route);
   meta.peerCid = '';
+  meta.peerName = '';
   writeFileSync(metaPath(route), JSON.stringify(meta, null, 2), { mode: 0o600 });
 }
 
-// Each agent is a separate client/lease, like a real proxy agent.
+// Each agent is a separate client/lease, like a real proxy agent. Routes live in
+// the daemon's default principal; an agent that reaches a route by invite is in
+// another principal (identities of one principal talk directly, without invites).
 async function makeAgent(name) {
   const client = await attachOursClient({ endpoint: daemon.url, stateDir: DAEMON_STATE, leaseToken: `agent-${name}` });
-  const created = await client.createIdentity({ name, bio: '', exposeLocal: false, localAutoAccept: true });
-  return { name, client, cid: created.info.cid };
+  const principal = `agent-${name.toLowerCase()}`;
+  await client.createPrincipal({ name: principal });
+  const created = await client.createIdentity({ name, type: 'agent', bio: '', principal });
+  return { name, client, cid: created.info.principalCid };
 }
+const routeAddress = (route) => `${route.name}@${route.cid}`;
 async function connect(agent, route) {
   await agent.client.addContact({ invite: route.invite });
   await waitFor(`${agent.name} contact with ${route.cid}`, async () => {
     const contacts = (await agent.client.listContacts()).contacts;
-    return contacts.some((c) => c.container_id === route.cid) ? true : undefined;
+    return contacts.some((c) => c.principalCid === route.cid && c.name === route.name) ? true : undefined;
   });
 }
 
@@ -139,11 +145,11 @@ async function extraInvite(routeName) {
     await client.close();
   }
 }
-async function connectWith(agent, routeCid, invite) {
+async function connectWith(agent, route, invite) {
   await agent.client.addContact({ invite });
-  await waitFor(`${agent.name} contact with ${routeCid}`, async () => {
+  await waitFor(`${agent.name} contact with ${routeAddress(route)}`, async () => {
     const contacts = (await agent.client.listContacts()).contacts;
-    return contacts.some((c) => c.container_id === routeCid) ? true : undefined;
+    return contacts.some((c) => c.principalCid === route.cid && c.name === route.name) ? true : undefined;
   });
 }
 
@@ -153,14 +159,14 @@ async function connectWith(agent, routeCid, invite) {
 async function widgetVerdict(agent, route) {
   await waitFor(`${agent.name} sees widget commands of ${route.cid}`, async () => {
     try {
-      const defs = await agent.client.listContactCommands({ contact: route.cid });
+      const defs = await agent.client.listContactCommands({ contact: routeAddress(route) });
       return defs.some((d) => d.name === 'telegram_widget_update') ? true : undefined;
     } catch {
       return undefined;
     }
   });
   const sent = await agent.client.sendCommand({
-    contact: route.cid, command: 'telegram_widget_update', arguments: { widget_ref: 'w_AAAAAAAAAAAA', chat_data: '{}' },
+    contact: routeAddress(route), command: 'telegram_widget_update', arguments: { widget_ref: 'w_AAAAAAAAAAAA', chat_data: '{}' },
   });
   const wireId = sent.wire_id;
   return waitFor(`${agent.name} command result`, async () => {
@@ -179,32 +185,27 @@ const keep = (run) => evidence.push(...run.output.split('\n').filter((l) => /pro
 let connector = startConnector();
 try {
   await waitForConnector(connector, 0, 'connector control API');
-  const observer = await attachOursClient({ endpoint: daemon.url, stateDir: DAEMON_STATE, leaseToken: 'binding-observer' });
-  await observer.createRootIdentity({ name: 'Binding Human', bio: '', exposeLocal: false });
-
   const pa = await makeAgent('PersonalAssistant');
   const linda = await makeAgent('PersonalAssistantLinda');
   const other = await makeAgent('OtherAgent');
   const late = await makeAgent('LateAgent');
 
-  // 1. A new route. The released daemon announces an accepted invite only as a
-  //    human notification (no typed contact event), so the route stays unbound
-  //    until a trigger reads the contact list: here, the agent's first command.
+  // 1. Each accepted invitation triggers binding from the complete contact list.
   const owner = await createRoute(connector, 'owner-dm', '101');
   const shared = await createRoute(connector, 'shared-dm', '202');
   await connect(pa, owner);
   await connect(linda, shared);
-  await sleep(300);
-  assert.equal(readMeta('owner-dm').peerCid, '', 'no binding from the contact notification alone');
-  assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'first command binds the sole contact and passes');
-  assert.equal(readMeta('owner-dm').peerCid, pa.cid);
-  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(command\): "PersonalAssistant"/);
+  await waitFor('named contact becomes the bound proxy', () => readMeta('owner-dm').peerName === pa.name);
+  assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'the bound contact passes');
+  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
+  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(contact_accepted\): PersonalAssistant@/);
 
   // 2. Offline: make owner-dm legacy (binding cleared), give shared-dm a second
   //    contact (ambiguous), and keep invites for later contacts.
   keep(connector); await connector.stop();
   clearBinding('owner-dm');
-  await connectWith(other, shared.cid, await extraInvite('shared-dm'));
+  clearBinding('shared-dm');
+  await connectWith(other, shared, await extraInvite('shared-dm'));
   const lateSharedInvite = await extraInvite('shared-dm');
   const otherOwnerInvite = await extraInvite('owner-dm');
   const ownerBytes = readFileSync(metaPath('owner-dm'));
@@ -231,11 +232,11 @@ try {
   await waitForConnector(connector, 2, 'restart restoring legacy routes');
   await waitFor('both routes restored', () =>
     connector.output.includes('[owner-dm] route restored') && connector.output.includes('[shared-dm] route restored') ? true : undefined);
-  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(restore\): "PersonalAssistant"/);
+  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(restore\): PersonalAssistant@/);
   assert.match(connector.output, /\[shared-dm\] proxy agent not bound \(restore\): the route has 2 contacts/);
   const ownerAfter = readMeta('owner-dm');
-  assert.equal(ownerAfter.peerCid, pa.cid);
-  assert.deepEqual(withoutPeer(ownerAfter), withoutPeer(JSON.parse(ownerBytes)), 'only peerCid changed');
+  assert.deepEqual([ownerAfter.peerCid, ownerAfter.peerName], [pa.cid, pa.name]);
+  assert.deepEqual(withoutPeer(ownerAfter), withoutPeer(JSON.parse(ownerBytes)), 'only the peer address changed');
   assert.deepEqual(readFileSync(metaPath('shared-dm')), sharedBytes, 'ambiguous route metadata untouched');
 
   assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'the bound PA passes authorization');
@@ -243,15 +244,15 @@ try {
   assert.equal(await widgetVerdict(other, shared), 'not_authorized', 'ambiguous route refuses the other contact');
 
   // 4. A third accepted contact on the ambiguous route does not bind it.
-  await connectWith(late, shared.cid, lateSharedInvite);
+  await connectWith(late, shared, lateSharedInvite);
   assert.equal(await widgetVerdict(late, shared), 'not_authorized', 'the newest contact is not adopted');
   assert.match(connector.output, /\[shared-dm\] proxy agent not bound \(command\): the route has 3 contacts/);
   assert.equal(readMeta('shared-dm').peerCid, '');
 
   // 5. A new contact on the bound route never replaces it, and is refused.
-  await connectWith(other, owner.cid, otherOwnerInvite);
+  await connectWith(other, owner, otherOwnerInvite);
   await sleep(300);
-  assert.equal(readMeta('owner-dm').peerCid, pa.cid);
+  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
   assert.equal(await widgetVerdict(other, owner), 'not_authorized', 'another contact of the bound route is refused');
 
   // 6. The binding survives restart.
@@ -260,7 +261,7 @@ try {
   await waitForConnector(connector, 2, 'final restart');
   await waitFor('owner-dm restored again', () => connector.output.includes('[owner-dm] route restored') ? true : undefined);
   assert.doesNotMatch(connector.output, /\[owner-dm\] proxy agent bound/, 'a bound route is not re-bound');
-  assert.equal(readMeta('owner-dm').peerCid, pa.cid);
+  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
   assert.equal(await widgetVerdict(pa, owner), 'unknown_widget');
 
   keep(connector);

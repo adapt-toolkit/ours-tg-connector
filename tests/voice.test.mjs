@@ -88,9 +88,10 @@ async function main() {
   const agent = await attachOursClient({
     endpoint: URL_, stateDir: DAEMON_STATE, leaseToken: 'voice-agent-tok',
   });
-  await connector.createRootIdentity({ name: 'Voice Human', bio: '', exposeLocal: false });
-  await connector.createIdentity({ name: 'Connector', bio: '', exposeLocal: false, localAutoAccept: true });
-  await agent.createIdentity({ name: 'Agent', bio: '', exposeLocal: false, localAutoAccept: true });
+  await connector.createIdentity({ name: 'Connector', type: 'application', bio: '' });
+  // The agent reaches the connector by invite, so it lives in another principal.
+  await agent.createPrincipal({ name: 'voice-agent' });
+  await agent.createIdentity({ name: 'Agent', type: 'agent', bio: '', principal: 'voice-agent' });
 
   // Become contacts (connector invites, agent redeems) — connector can then send
   // to the agent by name, exactly like a route → proxy agent.

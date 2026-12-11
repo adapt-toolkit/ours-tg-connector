@@ -22,14 +22,24 @@ import {
 } from '../src/widgets.ts';
 
 const TOKEN = '123456:FAKE-token_for_tests_only_000000';
-const AGENT_A = 'A'.repeat(64);
-const AGENT_B = 'B'.repeat(64);
-const STRANGER = 'C'.repeat(64);
+// Agents are addresses `name@<principal CID>`. SIBLING shares AGENT_A's principal CID.
+const AGENT_A = `agent-a@${'A'.repeat(64)}`;
+const AGENT_B = `agent-b@${'B'.repeat(64)}`;
+const STRANGER = `stranger@${'C'.repeat(64)}`;
+const SIBLING = `sibling@${'A'.repeat(64)}`;
 const CHAT_A = '1111';
 const CHAT_B = '2222';
 const tmpDirs = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'tg-widgets-')); tmpDirs.push(d); return d; };
-const ctx = (cid, wire = 'req-wire') => Object.freeze({ sender_cid: cid, sender_name: 'label', request_wire_id: wire });
+const ctx = (address, wire = 'req-wire') => {
+  const at = address.lastIndexOf('@');
+  return Object.freeze({ sender_cid: address.slice(at + 1), sender_identity: address.slice(0, at), sender_name: 'Untrusted display name', request_wire_id: wire });
+};
+// A history sender: its principal CID (also the legacy `id`) and its identity name.
+const sender = (address) => {
+  const at = address.lastIndexOf('@');
+  return { id: address.slice(at + 1), identity: address.slice(0, at), name: 'Untrusted display name', address };
+};
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
 const HTML = readFileSync(new URL('../examples/widget-choice.html', import.meta.url), 'utf8');
 
@@ -58,8 +68,8 @@ function mockTelegram(script = {}) {
   return { tg, calls, of: (m) => calls.filter((c) => c.method === m) };
 }
 
-function routeDeps({ chatId = CHAT_A, threadId = '', peerCid = AGENT_A, tg, dir = tmp(), name = 'route-a' } = {}) {
-  const view = { name, chatId, threadId, peerCid };
+function routeDeps({ chatId = CHAT_A, threadId = '', peer = AGENT_A, tg, dir = tmp(), name = 'route-a' } = {}) {
+  const view = { name, chatId, threadId, peer };
   return { view, deps: { route: () => ({ ...view }), tg, store: new WidgetStore(dir, () => {}), log: () => {} }, dir };
 }
 
@@ -178,7 +188,9 @@ try {
     const t = mockTelegram();
     const { deps } = routeDeps({ tg: t.tg });
     assert.equal((await sendWidgetCommand(deps, { request_id: 'r', html: HTML }, ctx(STRANGER))).code, 'not_authorized');
-    const unbound = routeDeps({ tg: t.tg, peerCid: '' });
+    // Another identity of the bound agent's principal is not the bound agent.
+    assert.equal((await sendWidgetCommand(deps, { request_id: 'r', html: HTML }, ctx(SIBLING))).code, 'not_authorized');
+    const unbound = routeDeps({ tg: t.tg, peer: '' });
     assert.equal((await sendWidgetCommand(unbound.deps, { request_id: 'r', html: HTML }, ctx(AGENT_A))).code, 'not_authorized');
     for (const [chatId, threadId] of [['-100123', ''], ['1111', '9'], ['0', '']]) {
       const r = routeDeps({ tg: t.tg, chatId, threadId });
@@ -301,6 +313,7 @@ try {
     assert.deepEqual(ok, { status: 'updated', widget_ref: sent.widget_ref, changed: true });
     assert.deepEqual(t.of('editMessageWidgetData')[0].body, { chat_id: 1111, message_id: 77, chat_data: '{"pick":0}', public_data: '' });
     assert.equal((await updateWidgetCommand(deps, { widget_ref: sent.widget_ref, chat_data: '1' }, ctx(STRANGER))).code, 'not_authorized');
+    assert.equal((await updateWidgetCommand(deps, { widget_ref: sent.widget_ref, chat_data: '1' }, ctx(SIBLING))).code, 'not_authorized');
     assert.equal((await updateWidgetCommand(deps, { widget_ref: unknown.widget_ref, chat_data: '1' }, ctx(AGENT_A))).code, 'unknown_widget');
     assert.equal((await updateWidgetCommand(deps, { widget_ref: 'w_guessedguess', chat_data: '1' }, ctx(AGENT_A))).code, 'unknown_widget');
     assert.equal((await updateWidgetCommand(deps, { widget_ref: sent.widget_ref }, ctx(AGENT_A))).code, 'invalid_arguments');
@@ -319,7 +332,7 @@ try {
   async function sentWidget(over = {}) {
     const t = mockTelegram(over.script);
     const r = routeDeps({ tg: t.tg, ...over.route });
-    const sent = await sendWidgetCommand(r.deps, { request_id: 'r', html: HTML }, ctx(r.view.peerCid));
+    const sent = await sendWidgetCommand(r.deps, { request_id: 'r', html: HTML }, ctx(r.view.peer));
     return { t, ...r, sent };
   }
   await test('a bound query is answered first with the fixed ack, then forwarded as untrusted data', async () => {
@@ -396,14 +409,14 @@ try {
   });
   await test('a widget whose agent was replaced does not forward to anyone', async () => {
     const { t, deps, sent, view } = await sentWidget();
-    view.peerCid = AGENT_B;
+    view.peer = AGENT_B;
     const out = await handleWidgetQuery(query({ message_id: sent.message_id }), deps, t.tg, async () => assert.fail('forwarded'), () => {});
     assert.equal(out, 'refused');
   });
   await test('two agents, two chats: each sees only its own widgets and queries', async () => {
     const t = mockTelegram();
-    const a = routeDeps({ tg: t.tg, chatId: CHAT_A, peerCid: AGENT_A, name: 'a' });
-    const b = routeDeps({ tg: t.tg, chatId: CHAT_B, peerCid: AGENT_B, name: 'b' });
+    const a = routeDeps({ tg: t.tg, chatId: CHAT_A, peer: AGENT_A, name: 'a' });
+    const b = routeDeps({ tg: t.tg, chatId: CHAT_B, peer: AGENT_B, name: 'b' });
     const wa = await sendWidgetCommand(a.deps, { request_id: 'same', html: HTML }, ctx(AGENT_A));
     const wb = await sendWidgetCommand(b.deps, { request_id: 'same', html: HTML }, ctx(AGENT_B));
     assert.deepEqual(t.of('sendWidget').map((c) => c.body.chat_id), [1111, 2222]);
@@ -585,7 +598,7 @@ try {
     const t = mockTelegram();
     const { deps } = routeDeps({ tg: t.tg });
     const row = (wire_id, message_kind, body, from = AGENT_A) => ({
-      seq: 0, msg_id: 0, wire_id, message_kind, from: { id: from, name: 'agent' }, peer: { id: from, name: 'agent' },
+      seq: 0, msg_id: 0, wire_id, message_kind, from: sender(from), peer: sender(from),
       direction: 'in', text: body, body, inbox_state: 'unread', status: 'unread', reply_to: null,
     });
     const unread = [
@@ -627,7 +640,7 @@ try {
     const t = mockTelegram();
     const { deps } = routeDeps({ tg: t.tg });
     const sent = [];
-    const unread = [{ wire_id: 'c1', message_kind: 'command', from: { id: STRANGER, name: 'x' }, body: JSON.stringify({ command: SEND_COMMAND, arguments: { request_id: 'r', html: HTML } }) }];
+    const unread = [{ wire_id: 'c1', message_kind: 'command', from: sender(STRANGER), body: JSON.stringify({ command: SEND_COMMAND, arguments: { request_id: 'r', html: HTML } }) }];
     const client = new OursClient({
       url: 'http://fixture.invalid', leaseToken: 'fixture-only',
       fetch: async (url, init) => {

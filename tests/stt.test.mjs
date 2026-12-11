@@ -105,7 +105,10 @@ console.log('=== config secret hygiene ===');
     const raw = fs.readFileSync(path, 'utf8');
     assert(!raw.includes(SECRET), 'writeConfig never persists the full sttApiKey');
     assert(raw.includes('set via env'), 'writeConfig writes a masked placeholder for a non-empty sttApiKey');
-    assert((fs.statSync(path).mode & 0o777) === 0o600, 'config.json is written mode 0600');
+    assert((fs.statSync(path).mode & 0o777) === 0o600, 'a new config.json is created mode 0600');
+    fs.chmodSync(path, 0o644);
+    writeConfig({ ...DEFAULT_CONFIG, sttEnabled: true, sttApiKey: SECRET });
+    assert((fs.statSync(path).mode & 0o777) === 0o644, 'updating config.json preserves its existing mode');
     fs.rmSync(path, { force: true });
   } finally {
     if (prev === undefined) delete process.env.OURS_TG_CONFIG; else process.env.OURS_TG_CONFIG = prev;

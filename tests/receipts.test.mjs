@@ -18,6 +18,7 @@ import {
   canonicalReaction,
   normalizeEmoji,
   isReceiptUpgrade,
+  receiptNotification,
   receiptRank,
   emojiFor,
   defaultSettings,
@@ -218,26 +219,41 @@ console.log('\n=== the message map: persistence across a restart ===');
   const dir = fs.mkdtempSync(join(tmpdir(), 'tgmap-'));
   try {
     const m1 = new MessageMap(dir);
-    m1.record('wire-A', { chatId: '-1001', messageId: 42, contactCid: 'peer1', direction: 'inbound' });
+    const principal = 'A'.repeat(64);
+    const address = `Agent@${principal}`;
+    const notification = (senderId, identity, kind) => receiptNotification({
+      event: 'receipt_received', sender_id: senderId, sender_identity: identity, kind, wire_ids: ['wire-A'],
+    });
+    function apply(update) {
+      return m1.applyReceipt(update.wireIds[0], update.kind, update.address);
+    }
+    m1.record('wire-A', { chatId: '-1001', messageId: 42, contactCid: address, direction: 'inbound' });
     eq(m1.get('wire-A').messageId, 42, 'a recorded wire_id resolves to its Telegram message');
     eq(m1.get('nope'), undefined, 'an unmapped wire_id resolves to nothing (never a "similar" message)');
     eq(m1.get(''), undefined, 'an empty wire_id resolves to nothing');
 
-    // Monotonic application, through the persisted row.
-    eq(m1.applyReceipt('wire-A', 'delivered').messageId, 42, 'delivered is applied and names its message');
-    eq(m1.applyReceipt('wire-A', 'delivered'), null, 'a duplicate delivered is a no-op (no second reaction)');
-    eq(m1.applyReceipt('wire-A', 'read').messageId, 42, 'read is applied over delivered');
-    eq(m1.applyReceipt('wire-A', 'delivered'), null, 'an out-of-order delivered after read is a no-op');
-    eq(m1.applyReceipt('unknown-wire', 'read'), null, 'a receipt for an unknown wire_id is a no-op');
+    eq(notification(principal.toLowerCase(), 'Agent', 'read').address, address, 'hex CID casing preserves the principal');
+    eq(notification(principal, undefined, 'read'), null, 'a receipt without a remote name cannot select a row');
+    eq(apply(notification(principal, 'Sibling', 'read')), null, 'a sibling on the same principal cannot advance the row');
+    eq(apply(notification(principal, 'agent', 'read')), null, 'identity names are case-sensitive');
+    eq(apply(notification('B'.repeat(64), 'Agent', 'read')), null, 'the same name on another principal cannot advance the row');
+    eq(m1.get('wire-A').receiptState, 'sent', 'mismatched receipts preserve the retained state');
+    eq(apply(notification(principal, 'Agent', 'delivered')).messageId, 42, 'the exact peer selects the Telegram message');
+    eq(apply(notification(principal, 'Agent', 'delivered')), null, 'a duplicate delivered is a no-op');
+    eq(apply(notification(principal, 'Agent', 'read')).messageId, 42, 'read advances a delivered message');
+    eq(apply(notification(principal, 'Agent', 'delivered')), null, 'delivered after read is a no-op');
+    eq(m1.applyReceipt('unknown-wire', 'read', address), null, 'an unknown wire id receives no reaction');
+    m1.record('legacy', { chatId: '-1001', messageId: 41, contactCid: principal, direction: 'inbound' });
+    eq(m1.applyReceipt('legacy', 'read', address), null, 'a CID-only retained row cannot select an identity');
 
-    m1.updateSettings('peer1', { receiptsEnabled: false });
+    m1.updateSettings(address, { receiptsEnabled: false });
     m1.updateSettings('peer2', { emojiRead: '🔥' });
 
     // Restart: a fresh instance over the same dir.
     const m2 = new MessageMap(dir);
     eq(m2.get('wire-A').messageId, 42, 'the wire_id → message mapping survives a daemon restart');
     eq(m2.get('wire-A').receiptState, 'read', 'the receipt state survives too (no reaction is re-sent)');
-    eq(m2.settingsFor('peer1').receiptsEnabled, false, '/receipts off survives a restart');
+    eq(m2.settingsFor(address).receiptsEnabled, false, '/receipts off survives a restart');
     eq(m2.settingsFor('peer2').receiptsEnabled, true, 'per-contact scoping: peer2 is unaffected by peer1');
     eq(m2.settingsFor('peer2').emojiRead, '🔥', 'peer2 keeps its own emoji');
     eq(m2.settingsFor('never-seen').emojiRead, DEFAULT_EMOJI_READ, 'an unknown contact gets defaults');
@@ -249,14 +265,14 @@ console.log('\n=== the message map: persistence across a restart ===');
     eq(reset.receiptsEnabled, false, '/emoji reset does NOT silently turn receipts back on');
 
     // Re-recording an existing wire_id must not reset an already-applied receipt.
-    m2.record('wire-A', { chatId: '-1001', messageId: 42, contactCid: 'peer1', direction: 'inbound' });
+    m2.record('wire-A', { chatId: '-1001', messageId: 42, contactCid: address, direction: 'inbound' });
     eq(m2.get('wire-A').receiptState, 'read', 're-recording a wire_id keeps its receipt state (idempotent)');
 
     // A receipt only ever confirms a message WE sent over ours — an inbound row.
     // An outbound row (the agent's own message, delivered to Telegram) must never
     // pick up a reaction.
-    m2.record('wire-OUT', { chatId: '-1001', messageId: 99, contactCid: 'peer1', direction: 'outbound' });
-    eq(m2.applyReceipt('wire-OUT', 'delivered'), null, 'an outbound row is never confirmed by a receipt');
+    m2.record('wire-OUT', { chatId: '-1001', messageId: 99, contactCid: address, direction: 'outbound' });
+    eq(m2.applyReceipt('wire-OUT', 'delivered', address), null, 'an outbound row is never confirmed by a receipt');
 
     // Settings set BEFORE an agent exists (no contact id) must still apply once
     // it connects — otherwise /receipts off silently un-does itself on pairing.

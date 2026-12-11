@@ -2,14 +2,16 @@
 // authoritative contact list only, exactly one valid contact, durable before
 // visible, serialized, never replaces a binding.
 import assert from 'node:assert/strict';
-import { makeProxyBinder } from '../src/proxy-binding.ts';
+import { makeProxyBinder, peerAddress } from '../src/proxy-binding.ts';
 
 const A = 'A'.repeat(64);
 const B = 'B'.repeat(64);
 const C = 'C'.repeat(64);
-const contact = (cid, name = cid.slice(0, 1)) => ({ name, container_id: cid });
+// A contact row: the remote identity name and its principal CID. The binding is the address name@CID.
+const contact = (cid, name = cid.slice(0, 1)) => ({ name: 'Display alias', remote: name, principalCid: cid });
+const at = (cid, name = cid.slice(0, 1)) => `${name}@${cid}`;
 
-// A fake route: in-memory cfg.peerCid plus a "disk" copy, a scripted contact list.
+// A fake route: in-memory binding address plus a "disk" copy, a scripted contact list.
 function route({ peer = '', contacts = [], persistFails = 0, listGate = null } = {}) {
   const state = { mem: peer, disk: peer, contacts, persistFails, writes: 0, logs: [], lists: 0 };
   const bind = makeProxyBinder({
@@ -21,12 +23,12 @@ function route({ peer = '', contacts = [], persistFails = 0, listGate = null } =
       if (snapshot.some((c) => c === 'THROW')) throw new Error('daemon unavailable');
       return snapshot;
     },
-    persist: (cid) => {
+    persist: (peer) => {
       if (state.persistFails > 0) { state.persistFails--; throw new Error('EACCES: disk full'); }
       state.writes++;
-      state.disk = cid;
+      state.disk = peerAddress(peer);
     },
-    commit: (cid) => { state.mem = cid; },
+    commit: (peer) => { state.mem = peerAddress(peer); },
     log: (m) => state.logs.push(m),
   });
   return { state, bind };
@@ -44,15 +46,17 @@ const check = async (name, fn) => { await fn(); checks++; console.log(`ok - ${na
 await check('legacy route with one contact binds on restore, durable then visible', async () => {
   const r = route({ contacts: [contact(A, 'PersonalAssistant')] });
   assert.equal(await r.bind('restore'), 'bound');
-  assert.equal(r.state.disk, A);
-  assert.equal(r.state.mem, A);
-  assert.ok(r.state.logs.some((l) => l.includes('"PersonalAssistant"') && l.includes(A)));
+  const PA = at(A, 'PersonalAssistant');
+  assert.equal(r.state.disk, PA);
+  assert.equal(r.state.mem, PA);
+  assert.ok(r.state.logs.some((l) => l.includes(PA)));
   const again = restart(r);
-  assert.equal(again.state.mem, A, 'binding survives restart');
+  assert.equal(again.state.mem, PA, 'binding survives restart');
   assert.equal(await again.bind('restore'), 'kept');
   assert.equal(again.state.lists, 0, 'a bound route does not even list contacts');
-  assert.ok(authorized(again, A));
-  assert.ok(!authorized(again, B), 'another sender is refused');
+  assert.ok(authorized(again, PA));
+  assert.ok(!authorized(again, at(B)), 'another sender is refused');
+  assert.ok(!authorized(again, at(A, 'Other')), 'another identity of the same principal is refused');
 });
 
 await check('no contacts: stays unbound, silently', async () => {
@@ -60,7 +64,7 @@ await check('no contacts: stays unbound, silently', async () => {
   assert.equal(await r.bind('restore'), 'none');
   assert.equal(r.state.mem, '');
   assert.equal(r.state.writes, 0);
-  assert.ok(!authorized(r, A));
+  assert.ok(!authorized(r, at(A)));
 });
 
 await check('ambiguous legacy route (2) stays unbound, and a third accepted contact does not bind', async () => {
@@ -71,18 +75,18 @@ await check('ambiguous legacy route (2) stays unbound, and a third accepted cont
   assert.equal(r.state.mem, '');
   assert.equal(r.state.disk, '');
   assert.equal(r.state.writes, 0);
-  for (const s of [A, B, C]) assert.ok(!authorized(r, s));
+  for (const s of [A, B, C]) assert.ok(!authorized(r, at(s)));
   assert.ok(r.state.logs.some((l) => l.includes('3 contacts')));
 });
 
 await check('existing binding is kept regardless of later contacts', async () => {
-  const r = route({ peer: A, contacts: [contact(B)] });
+  const r = route({ peer: at(A), contacts: [contact(B)] });
   assert.equal(await r.bind('restore'), 'kept');
   r.state.contacts.push(contact(C));
   assert.equal(await r.bind('local_contact_added'), 'kept');
-  assert.equal(r.state.mem, A);
+  assert.equal(r.state.mem, at(A));
   assert.equal(r.state.writes, 0);
-  assert.ok(authorized(r, A) && !authorized(r, B));
+  assert.ok(authorized(r, at(A)) && !authorized(r, at(B)));
 });
 
 await check('new route binds its first accepted contact; a second contact never replaces it', async () => {
@@ -92,11 +96,11 @@ await check('new route binds its first accepted contact; a second contact never 
   assert.equal(await r.bind('contact_accepted'), 'bound');
   r.state.contacts.push(contact(B));
   assert.equal(await r.bind('sibling_contact_added'), 'kept');
-  assert.equal(r.state.mem, A);
+  assert.equal(r.state.mem, at(A));
   assert.equal(r.state.writes, 1);
 });
 
-await check('malformed container id is refused', async () => {
+await check('malformed principal CID is refused', async () => {
   for (const bad of ['a'.repeat(64), 'A'.repeat(63), '', 'Z'.repeat(64), A + ' ']) {
     const r = route({ contacts: [contact(bad)] });
     assert.equal(await r.bind('restore'), 'invalid', JSON.stringify(bad));
@@ -111,7 +115,7 @@ await check('contact list error: unbound, no write; a later trigger re-evaluates
   assert.equal(r.state.mem, '');
   r.state.contacts = [contact(A)];
   assert.equal(await r.bind('contact_accepted'), 'bound');
-  assert.equal(r.state.mem, A);
+  assert.equal(r.state.mem, at(A));
 });
 
 await check('failed persist leaves memory and disk unbound; queued event retries; restart authorizes', async () => {
@@ -121,11 +125,11 @@ await check('failed persist leaves memory and disk unbound; queued event retries
   assert.equal(await first, 'error');
   assert.equal(r.state.mem, '', 'not visible in memory after a failed write');
   assert.equal(r.state.disk, '', 'old metadata intact');
-  assert.ok(!authorized(r, A), 'authorization stays closed after the failure');
+  assert.ok(!authorized(r, at(A)), 'authorization stays closed after the failure');
   assert.equal(await queued, 'bound', 'the queued event re-evaluates and binds');
   const again = restart(r);
-  assert.equal(again.state.mem, A);
-  assert.ok(authorized(again, A) && !authorized(again, B));
+  assert.equal(again.state.mem, at(A));
+  assert.ok(authorized(again, at(A)) && !authorized(again, at(B)));
 });
 
 await check('persist failing every time keeps the route closed across restart', async () => {
@@ -134,7 +138,7 @@ await check('persist failing every time keeps the route closed across restart', 
   assert.equal(await r.bind('contact_accepted'), 'error');
   const again = restart(r);
   assert.equal(again.state.mem, '');
-  assert.ok(!authorized(again, A));
+  assert.ok(!authorized(again, at(A)));
 });
 
 await check('competing evaluations are serialized: one list at a time, one write, first binding wins', async () => {
@@ -152,7 +156,7 @@ await check('competing evaluations are serialized: one list at a time, one write
   assert.equal(await p1, 'bound');
   assert.equal(await p2, 'kept');
   assert.equal(r.state.lists, 1, 'the queued evaluation re-checks the binding before listing');
-  assert.equal(r.state.mem, A);
+  assert.equal(r.state.mem, at(A));
   assert.equal(r.state.writes, 1);
 });
 
@@ -161,10 +165,10 @@ await check('re-check after the await: binding set while listing is not overwrit
   const r = route({ contacts: [contact(B)], listGate: () => new Promise((res) => { resolveGate = res; }) });
   const p = r.bind('restore');
   await new Promise((res) => setImmediate(res));
-  r.state.mem = A; // bound by some other path while the list was in flight
+  r.state.mem = at(A); // bound by some other path while the list was in flight
   resolveGate();
   assert.equal(await p, 'kept');
-  assert.equal(r.state.mem, A);
+  assert.equal(r.state.mem, at(A));
   assert.equal(r.state.writes, 0);
 });
 
@@ -172,10 +176,26 @@ await check('two routes bind only their own contact (isolation)', async () => {
   const r1 = route({ contacts: [contact(A, 'PersonalAssistant')] });
   const r2 = route({ contacts: [contact(B, 'PersonalAssistantLinda')] });
   await Promise.all([r1.bind('restore'), r2.bind('restore')]);
-  assert.equal(r1.state.mem, A);
-  assert.equal(r2.state.mem, B);
-  assert.ok(authorized(r1, A) && !authorized(r1, B));
-  assert.ok(authorized(r2, B) && !authorized(r2, A));
+  const [pa, linda] = [at(A, 'PersonalAssistant'), at(B, 'PersonalAssistantLinda')];
+  assert.equal(r1.state.mem, pa);
+  assert.equal(r2.state.mem, linda);
+  assert.ok(authorized(r1, pa) && !authorized(r1, linda));
+  assert.ok(authorized(r2, linda) && !authorized(r2, pa));
+});
+
+await check('two contacts in one peer principal are two contacts: ambiguous, never collapsed by CID', async () => {
+  const r = route({ contacts: [contact(A, 'messenger'), contact(A, 'bot')] });
+  assert.equal(await r.bind('restore'), 'ambiguous');
+  assert.equal(r.state.mem, '');
+  assert.equal(r.state.writes, 0);
+});
+
+await check('a contact without an identity name is refused', async () => {
+  for (const name of ['', undefined, 7]) {
+    const r = route({ contacts: [{ name: 'Alias', remote: name, principalCid: A }] });
+    assert.equal(await r.bind('restore'), 'invalid', JSON.stringify(name));
+    assert.equal(r.state.mem, '');
+  }
 });
 
 console.log(`proxy-binding: ${checks} checks passed`);
