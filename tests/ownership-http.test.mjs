@@ -103,7 +103,7 @@ for (const [name, chatId, leaseToken] of routeRecords) {
   mkdirSync(dir);
   writeFileSync(join(dir, 'connection.json'), JSON.stringify({
     v: 1, name, botName: 'fixture', chatId, threadId: '', label: '', bio: `${name} bio`,
-    payloadMode: 'plain', deniedMessage: '', peerCid: '', leaseToken,
+    payloadMode: 'plain', deniedMessage: '', peerCid: '', peerName: '', leaseToken,
     createdAt: new Date(0).toISOString(),
   }), { mode: 0o600 });
 }

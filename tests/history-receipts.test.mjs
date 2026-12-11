@@ -34,14 +34,14 @@ console.log('=== receipt catch-up follows newest-first history cursors ===');
   const count = await reconcileReceiptHistory(
     client,
     new Set(['retained-old']),
-    async (sender, kind, wires) => { applied.push({ sender, kind, wires }); },
+    async (kind, wires) => { applied.push({ kind, wires }); },
   );
   assert.equal(count, 1);
   assert.deepEqual(calls, [
     { direction: 'out', limit: 200 },
     { direction: 'out', limit: 200, before_seq: 50 },
   ]);
-  assert.deepEqual(applied, [{ sender: 'agent-cid', kind: 'read', wires: ['retained-old'] }]);
+  assert.deepEqual(applied, [{ kind: 'read', wires: ['retained-old'] }]);
 }
 
 console.log('history receipt reconciliation OK');

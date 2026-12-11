@@ -24,8 +24,11 @@ Two layers:
   (`add_bot`). One token == one `getUpdates` poll loop (Telegram allows only one
   consumer per token). The loop demultiplexes each update to a route by **chat-key**
   (`chatId`, or `chatId:threadId` for a forum topic).
-- **Route** — one ours identity in the shared daemon pinned to one chat-key,
-  bridged to one proxy agent. A route **references its bot by name**, so the token
+- **Route** — one ours identity (actor type `application`, named after the route,
+  in the daemon's default principal) pinned to one chat-key, bridged to one proxy
+  agent. The route records that agent's address — its principal CID plus its
+  identity name, `peerCid` and `peerName` in `connection.json` — because several
+  identities can share one principal CID. A route **references its bot by name**, so the token
   lives in exactly one place; many routes share a bot. The invite a route emits is
   byte-compatible with the ours `add_contact` tool.
 
@@ -44,10 +47,13 @@ customers; escalate refunds to a human").
    it in the bot registry (`bots.json`).
 2. You run `add_new_connection` referencing that bot by name (`--bot <name>`) plus a
    chat id (+ optional `--thread-id` for a forum topic and `--bio` for the agent's
-   context). The connector mints a fresh identity, sets its name + bio, and prints
-   an **invite blob**.
+   context). The connector creates a fresh `application` identity, sets its name +
+   bio, and prints its address and an **invite blob**.
 3. You paste that blob into your proxy agent via its `add_contact`. The connector
    route identity — already live through the daemon — completes the encrypted-channel handshake.
+   The proxy agent must be in another principal than the route (another daemon, or
+   another principal of this one): identities of one principal talk directly and
+   do not redeem each other's invites.
 4. From then on:
    - every message in that chat/topic is forwarded to its agent as a JSON
      **message envelope** (sender + chat metadata, reply/forward context, and any

@@ -40,7 +40,7 @@ export const MAX_ROWS = 4000;
 export interface MessageRow {
   chatId: string; // string, so a large/negative Telegram id never loses precision
   messageId: number;
-  contactCid: string;
+  contactCid: string; // informational: the contact address (inbound) or sender CID (outbound); never read back
   direction: 'inbound' | 'outbound';
   receiptState: ReceiptState;
   createdAt: string; // ISO-8601

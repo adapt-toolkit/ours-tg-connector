@@ -345,7 +345,7 @@ async function cmdAddConnection(argv: string[]): Promise<void> {
     err(`failed to reach the connector control API: ${String(e)}`);
     process.exit(1);
   }
-  const body = (await res.json()) as { ok: boolean; cid?: string; invite?: string; botUsername?: string; error?: string };
+  const body = (await res.json()) as { ok: boolean; cid?: string; address?: string; invite?: string; botUsername?: string; error?: string };
   if (!body.ok || !body.invite) {
     err(`add_new_connection failed: ${body.error ?? `HTTP ${res.status}`}`);
     process.exit(1);
@@ -353,7 +353,7 @@ async function cmdAddConnection(argv: string[]): Promise<void> {
 
   out('');
   out(`Connection "${name}" created.`);
-  out(`  identity (container id): ${body.cid}`);
+  out(`  identity address:        ${body.address ?? body.cid}`);
   out(`  telegram bot:            ${botName}${body.botUsername ? ` (@${body.botUsername})` : ''}`);
   out(`  bridged chat id:         ${chatId}${threadId ? `  (topic ${threadId})` : ''}`);
   if (bio) out(`  identity bio:            ${bio}`);
@@ -388,8 +388,8 @@ async function cmdListConnections(): Promise<void> {
       label: string;
       bio: string | null;
       payloadMode: 'plain' | 'envelope';
-      peerCid: string | null;
-      contacts: Array<{ name: string; cid: string }>;
+      peer: string | null;
+      contacts: Array<{ name: string; cid: string; address: string }>;
     }>;
   };
   const conns = body.connections ?? [];
@@ -407,15 +407,15 @@ async function cmdListConnections(): Promise<void> {
     const uname = routes[0]?.botUsername;
     out(`▸ bot ${botName}${uname ? ` (@${uname})` : ''} — ${routes.length} route(s)`);
     for (const c of routes) {
-      const peer = c.peerCid ? `proxy ${c.peerCid}` : 'awaiting proxy';
+      const peer = c.peer ? `proxy ${c.peer}` : 'awaiting proxy';
       const chat = c.chatId === '0' || c.chatId === '' ? 'any chat (catch-all)' : `${c.chatId}${c.threadId ? ` · topic ${c.threadId}` : ''}`;
       out(`    • ${c.name}${c.label ? ` (${c.label})` : ''}`);
-      out(`        identity: ${c.cid}`);
+      out(`        identity: ${c.name}@${c.cid}`);
       out(`        chat:     ${chat}`);
       if (c.bio) out(`        bio:      ${c.bio}`);
       out(`        payload:  ${c.payloadMode}`);
       out(`        status:   ${peer}`);
-      if (c.contacts.length) out(`        contacts: ${c.contacts.map((x) => `${x.name} (${x.cid})`).join(', ')}`);
+      if (c.contacts.length) out(`        contacts: ${c.contacts.map((x) => x.address).join(', ')}`);
     }
   }
 }

@@ -83,9 +83,8 @@ try {
   await startDaemon();
   if (!hmac) copyFileSync(join(daemonState,'daemon-token'),credentialPath);
   control=await attachOursClient({endpoint,expectedInstanceId:instanceId,credentialPath,sessionMode:'external',leaseToken:randomUUID(),env:{}});
-  await control.createRootIdentity({name:'FixtureRoot',bio:'',exposeLocal:false,localAutoAccept:true,skipIfRootExists:false});
   sibling=await attachOursClient({endpoint,expectedInstanceId:instanceId,credentialPath,sessionMode:'external',leaseToken:randomUUID(),env:{}});
-  await sibling.createTemporaryIdentity({name:'SiblingTemp',bio:'',exposeLocal:false,localAutoAccept:true});
+  await sibling.createTemporaryIdentity({name:'SiblingTemp',type:'agent',bio:''});
   if (provisionEntry) writeFileSync(join(tgState, 'provision.json'), JSON.stringify({
     bots: [{ name: 'fixture', botToken: '1:synthetic-fixture' }],
     connections: routeNames.map((name, index) => ({ name, botName: 'fixture', chatId: String(100 + index), label: 'V1 fixture', bio: '', payloadMode: 'plain' })),

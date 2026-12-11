@@ -99,17 +99,17 @@ const observer = await attachOursClient({
   stateDir: DAEMON_STATE,
   leaseToken: 'unrelated-observer-lease',
 });
-await observer.createRootIdentity({ name: 'Ownership Human', bio: '', exposeLocal: false });
 const unrelated = await observer.createIdentity({
-  name: 'UnrelatedGlobal', bio: 'must survive connector cleanup',
-  exposeLocal: false, localAutoAccept: true,
+  name: 'UnrelatedGlobal', type: 'agent', bio: 'must survive connector cleanup',
 });
 const agent = await attachOursClient({
   endpoint: daemon.url,
   stateDir: DAEMON_STATE,
   leaseToken: 'proxy-agent-separate-lease',
 });
-await agent.createIdentity({ name: 'ProxyAgent', bio: '', exposeLocal: false, localAutoAccept: true });
+// The proxy agent reaches the route by invite, so it lives in another principal.
+await agent.createPrincipal({ name: 'proxy-agent' });
+await agent.createIdentity({ name: 'ProxyAgent', type: 'agent', bio: '', principal: 'proxy-agent' });
 
 let connector = startConnector();
 try {
@@ -137,13 +137,13 @@ try {
     'route metadata carries only name-based ownership bookkeeping, not CID provenance');
 
   const before = await observer.listIdentities();
-  assert.equal(before.find((row) => row.name === 'UnrelatedGlobal')?.cid, unrelated.info.cid);
-  assert.equal(before.find((row) => row.name === 'OwnedRoute')?.cid, created.cid);
+  assert.equal(before.find((row) => row.name === 'UnrelatedGlobal')?.principalCid, unrelated.info.principalCid);
+  assert.equal(before.find((row) => row.name === 'OwnedRoute')?.principalCid, created.cid);
 
   await agent.addContact({ invite: created.invite });
   await waitFor('proxy agent contact handshake', async () => {
     const contacts = (await agent.listContacts()).contacts;
-    return contacts.some((contact) => contact.container_id === created.cid) ? true : undefined;
+    return contacts.some((contact) => contact.principalCid === created.cid && contact.name === 'OwnedRoute') ? true : undefined;
   });
 
   // Stop only the connector; the released CLI 1.0.1 daemon and both unrelated
@@ -159,10 +159,10 @@ try {
   const afterRestart = await observer.listIdentities();
   assert.equal(afterRestart.filter((row) => row.name === 'OwnedRoute').length, 1,
     'restart re-binds the existing identity instead of creating a replacement');
-  assert.equal(afterRestart.find((row) => row.name === 'OwnedRoute')?.cid, created.cid);
+  assert.equal(afterRestart.find((row) => row.name === 'OwnedRoute')?.principalCid, created.cid);
 
   const outputBeforeMessage = connector.output.length;
-  await agent.sendMessage({ contact: created.cid, text: 'delivery after stable-lease restart' });
+  await agent.sendMessage({ contact: created.address, text: 'delivery after stable-lease restart' });
   await waitFor('post-restart delivery to reach connector', () => {
     const freshOutput = connector.output.slice(outputBeforeMessage);
     return /\[OwnedRoute\] ordered Telegram message drain stopped/.test(freshOutput) ? true : undefined;
@@ -175,7 +175,7 @@ try {
   assert.equal(removed.identityLeftBehind, false);
 
   const after = await observer.listIdentities();
-  assert.equal(after.find((row) => row.name === 'UnrelatedGlobal')?.cid, unrelated.info.cid,
+  assert.equal(after.find((row) => row.name === 'UnrelatedGlobal')?.principalCid, unrelated.info.principalCid,
     'identity held by a different client/lease survives connector release and removal');
   assert.equal(after.some((row) => row.name === 'OwnedRoute'), false,
     'connector-owned route identity is removed by its persisted name');

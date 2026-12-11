@@ -12,7 +12,7 @@ const operations = {
   async addBot(name, token) { createdBots++; bots.set(name, { token }); },
   async createConnection(cfg) {
     createdConnections++; connections.set(cfg.name, cfg);
-    return { cid: 'fixture-cid', invite: 'fixture-invite', botUsername: 'fixture_bot' };
+    return { cid: 'fixture-cid', address: 'alerts@fixture-cid', invite: 'fixture-invite', botUsername: 'fixture_bot' };
   },
 };
 const input = { bots: [{ name: 'primary', botToken: '12345678:full-secret' }],

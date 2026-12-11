@@ -9,7 +9,7 @@ type Operations = {
   bots: ReadonlyMap<string, { token: string }>;
   connections: ReadonlyMap<string, Route>;
   addBot(name: string, token: string): Promise<unknown>;
-  createConnection(route: Route): Promise<{ cid: string; invite: string; botUsername: string }>;
+  createConnection(route: Route): Promise<{ cid: string; address: string; invite: string; botUsername: string }>;
 };
 
 // Provision input/output must be an owned regular file (not a symlink or another

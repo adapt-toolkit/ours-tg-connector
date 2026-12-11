@@ -142,6 +142,9 @@ jobs:
       - run: npm ci
       - name: Compute ephemeral -nightly.N version (working tree only, not committed)
         run: bash .github/workflows/scripts/bump-nightly.sh
+        env:
+          # Breaking version line for the principal-identities release: 3.0.0-nightly.N.
+          NIGHTLY_BASE_MAJOR: "3"
       - name: Compile MUFL packet (migration core)
         run: if [ -f scripts/compile-mufl.sh ]; then bash scripts/compile-mufl.sh; fi
       - run: npm run build

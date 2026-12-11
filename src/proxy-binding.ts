@@ -1,11 +1,13 @@
-// Proxy-agent binding for a route (cfg.peerCid).
+// Proxy-agent binding for a route (cfg.peerCid + cfg.peerName).
 //
-// The route's proxy agent is the one contact its identity has. A route binds it
-// once, from the authenticated daemon contact list, never from an event payload,
-// a name or command arguments:
+// The route's proxy agent is the one contact its identity has, recorded as its
+// address: the peer principal CID plus the peer identity name. Several identities
+// can share one principal CID, so the CID alone never identifies the agent. A
+// route binds it once, from the authenticated daemon contact list, never from an
+// event payload, a display name or command arguments:
 //   - a configured non-empty binding is never changed;
-//   - exactly one contact with a well-formed container id binds it;
-//   - zero or several contacts, a malformed id, a list error or a write error
+//   - exactly one contact with a well-formed principal CID and name binds it;
+//   - zero or several contacts, a malformed address, a list error or a write error
 //     leave the route unbound (widget commands refuse; ordinary messages keep
 //     their existing fallback), and the next trigger re-evaluates.
 // The binding is written to disk before it becomes visible in memory, and
@@ -17,11 +19,21 @@
 
 export const CONTAINER_ID = /^[0-9A-F]{64}$/;
 
+/** A remote address: the peer principal CID and the peer identity name. */
+export interface PeerAddress { peerCid: string; peerName: string }
+/** The fields of a daemon contact row the binder reads: the remote identity name and its principal CID. */
+export interface ProxyContact { name: string; principalCid: string }
+
+/** `name@<principal CID>` for a bound peer, '' while unbound. */
+export function peerAddress(peer: Partial<PeerAddress> | null | undefined): string {
+  return peer && peer.peerCid && peer.peerName ? `${peer.peerName}@${peer.peerCid}` : '';
+}
+
 export interface ProxyBindingDeps {
-  current(): string; // the in-memory binding ('' when unbound)
-  listContacts(): Promise<Array<{ name: string; container_id: string }>>;
-  persist(peerCid: string): void; // durable write of the route metadata with this binding; throws on failure
-  commit(peerCid: string): void; // expose the binding in memory (after persist succeeded)
+  current(): string; // the in-memory binding as an address ('' when unbound)
+  listContacts(): Promise<ProxyContact[]>;
+  persist(peer: PeerAddress): void; // durable write of the route metadata with this binding; throws on failure
+  commit(peer: PeerAddress): void; // expose the binding in memory (after persist succeeded)
   log(msg: string): void;
 }
 
@@ -31,7 +43,7 @@ export function makeProxyBinder(deps: ProxyBindingDeps): (reason: string) => Pro
   let chain: Promise<unknown> = Promise.resolve();
   const evaluate = async (reason: string): Promise<BindOutcome> => {
     if (deps.current()) return 'kept';
-    let contacts: Array<{ name: string; container_id: string }>;
+    let contacts: ProxyContact[];
     try {
       contacts = await deps.listContacts();
     } catch (err) {
@@ -46,18 +58,20 @@ export function makeProxyBinder(deps: ProxyBindingDeps): (reason: string) => Pro
       return 'ambiguous';
     }
     const [only] = contacts;
-    if (typeof only.container_id !== 'string' || !CONTAINER_ID.test(only.container_id)) {
-      deps.log(`proxy agent not bound (${reason}): the only contact has a malformed container id`);
+    if (typeof only.principalCid !== 'string' || !CONTAINER_ID.test(only.principalCid)
+      || typeof only.name !== 'string' || !only.name) {
+      deps.log(`proxy agent not bound (${reason}): the only contact has a malformed address`);
       return 'invalid';
     }
+    const peer: PeerAddress = { peerCid: only.principalCid, peerName: only.name };
     try {
-      deps.persist(only.container_id);
+      deps.persist(peer);
     } catch (err) {
       deps.log(`proxy agent not bound (${reason}): saving the binding failed: ${String(err)}`);
       return 'error';
     }
-    deps.commit(only.container_id);
-    deps.log(`proxy agent bound (${reason}): "${only.name}" (${only.container_id})`);
+    deps.commit(peer);
+    deps.log(`proxy agent bound (${reason}): ${peerAddress(peer)}`);
     return 'bound';
   };
   return (reason) => {

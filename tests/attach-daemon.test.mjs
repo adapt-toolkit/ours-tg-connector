@@ -52,9 +52,8 @@ const routeToken = 'route-lease-tok';
 const route = await attachOursClient({ endpoint: URL_, stateDir: DAEMON_STATE, leaseToken: routeToken });
 
 // ----- create a route identity and mint its invite ---------------------------
-await route.createRootIdentity({ name: 'Attach Human', bio: '', exposeLocal: false });
-const made = await route.createIdentity({ name: 'TgRoute', bio: 'the group chat', exposeLocal: false, localAutoAccept: true });
-ok(made.info.name === 'TgRoute' && made.info.cid.length > 0, 'the route identity was created IN THE DAEMON');
+const made = await route.createIdentity({ name: 'TgRoute', type: 'application', bio: 'the group chat' });
+ok(made.info.name === 'TgRoute' && made.info.principalCid.length > 0, 'the route identity was created IN THE DAEMON');
 const invite = await route.generateInvite({});
 ok(typeof invite.blob === 'string' && invite.blob.length > 40, 'the route printed a redeemable invite');
 
@@ -74,7 +73,10 @@ ok(seenByOther.find((r) => r.name === 'TgRoute').session === 'other-live',
 // The agent side: a second identity in the SAME daemon, redeeming the invite —
 // which is the proxy agent's role in production.
 const agent = await attachOursClient({ endpoint: URL_, stateDir: DAEMON_STATE, leaseToken: 'agent-lease-tok' });
-await agent.createIdentity({ name: 'Agent', bio: '', exposeLocal: false, localAutoAccept: true });
+// Identities of one principal talk without invites, so the agent that redeems the
+// route's invite lives in another principal.
+await agent.createPrincipal({ name: 'agent' });
+await agent.createIdentity({ name: 'Agent', type: 'agent', bio: '', principal: 'agent' });
 await agent.addContact({ invite: invite.blob });
 await until('the agent to see the route as a contact', async () => {
   const v = await agent.listContacts();

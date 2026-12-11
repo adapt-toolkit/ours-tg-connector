@@ -25,7 +25,7 @@ export interface ReceiptHistoryClient {
 export async function reconcileReceiptHistory(
   client: ReceiptHistoryClient,
   retainedWireIds: ReadonlySet<string>,
-  apply: (senderCid: string, kind: ReceiptState, wireIds: string[]) => Promise<void>,
+  apply: (kind: ReceiptState, wireIds: string[]) => Promise<void>,
 ): Promise<number> {
   if (retainedWireIds.size === 0) return 0;
   const remaining = new Set(retainedWireIds);
@@ -40,7 +40,7 @@ export async function reconcileReceiptHistory(
     for (const item of page.items) {
       if (!remaining.delete(item.wire_id)) continue;
       if (item.delivery_state === 'delivered' || item.delivery_state === 'read') {
-        await apply(item.peer.id, item.delivery_state, [item.wire_id]);
+        await apply(item.delivery_state, [item.wire_id]);
         reconciled += 1;
       }
     }

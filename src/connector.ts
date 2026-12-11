@@ -49,7 +49,7 @@ import { applyProvision } from './provision.js';
 //   STATE_DIR/bots.json          { name: { name, token, username, createdAt } }
 //   STATE_DIR/<route-name>/connection.json
 //                                { botName, chatId, threadId, bio, label,
-//                                  peerCid, leaseToken, ... }
+//                                  peerCid, peerName, leaseToken, ... }
 //
 // identity.key and state_data.bin ARE GONE. The daemon owns identity material and
 // packet state; this process holds nothing an attacker would want except the
@@ -103,7 +103,7 @@ import {
 import { drainMessages as drainHistoryMessages, drainFiles as drainHistoryFiles } from './history-delivery';
 import { reconcileReceiptHistory } from './history-receipts';
 import { singleFlight, type SingleFlight } from './single-flight';
-import { makeProxyBinder, type BindOutcome } from './proxy-binding';
+import { makeProxyBinder, peerAddress, type BindOutcome } from './proxy-binding';
 
 const CONFIG = loadConfig();
 const STATE_DIR = CONFIG.stateDir;
@@ -130,7 +130,10 @@ interface ConnectionFile {
   bio: string; // group/topic context set on the identity (embedded in its invite, read by the agent)
   payloadMode: PayloadMode; // envelope preserves Telegram metadata; plain forwards DM text directly
   deniedMessage: string; // reply sent to a non-routed chat when the bot serves exactly one route
-  peerCid: string; // the proxy agent's container id once it accepts the invite ('' until then)
+  // The proxy agent's address once it accepts the invite ('' until then): its principal CID and its identity
+  // name. Several identities can share one principal CID, so both fields identify the agent.
+  peerCid: string;
+  peerName: string;
   // Persisted owner ID: stable across reconnect/restart until terminal release.
   // Cleared only after acknowledged release; absent legacy records mint on restore.
   leaseToken?: string;
@@ -192,14 +195,14 @@ function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bo
     drainFiles: singleFlight(() => forwardFilesToTelegram(conn)),
     syncReceipts: singleFlight(() => syncReceiptHistory(conn)),
     bindProxy: makeProxyBinder({
-      current: () => cfg.peerCid,
+      current: () => peerAddress(cfg),
       listContacts: async () => (await client.listContacts()).contacts,
-      persist: (peerCid) => writeMeta(dir, { ...cfg, peerCid }),
-      commit: (peerCid) => { cfg.peerCid = peerCid; },
+      persist: (peer) => writeMeta(dir, { ...cfg, ...peer }),
+      commit: (peer) => { cfg.peerCid = peer.peerCid; cfg.peerName = peer.peerName; },
       log: (m) => log(`[${cfg.name}] ${m}`),
     }),
     widgets: {
-      route: () => ({ name: cfg.name, chatId: cfg.chatId, threadId: cfg.threadId, peerCid: cfg.peerCid }),
+      route: () => ({ name: cfg.name, chatId: cfg.chatId, threadId: cfg.threadId, peer: peerAddress(cfg) }),
       tg: bot.tg,
       store: new WidgetStore(dir, (m) => log(`[${cfg.name}] ${m}`)),
       log: (m) => log(m),
@@ -546,19 +549,18 @@ function watchRoute(conn: Connection): void {
           } else if (event === 'file_received') {
             await conn.drainFiles();
           } else if (event === 'receipt_received') {
-            const senderCid = typeof ev.sender_id === 'string' ? ev.sender_id : '';
             const kind = ev.kind === 'delivered' || ev.kind === 'read' ? ev.kind : null;
             const wireIds = Array.isArray(ev.wire_ids)
               ? ev.wire_ids.filter((v): v is string => typeof v === 'string' && v.length > 0)
               : [];
-            if (senderCid && kind && wireIds.length) {
-              await applyReceiptReactions(conn, senderCid, kind, wireIds);
+            if (kind && wireIds.length) {
+              await applyReceiptReactions(conn, kind, wireIds);
             } else {
               await conn.syncReceipts();
             }
           } else if (event === 'sync_required') {
             await Promise.all([conn.drainMessages(), conn.drainFiles(), conn.syncReceipts()]);
-          } else if (event === 'contact_accepted' || event === 'sibling_contact_added' || event === 'local_contact_added') {
+          } else if (event === 'contact_accepted') {
             // The event only triggers a re-evaluation: the binding comes from the
             // authenticated contact list (exactly one contact), never from this
             // payload, and an existing binding is never replaced.
@@ -619,12 +621,14 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
   // transcribed AND the operator did not ask to keep the audio.
   const sendAudio = !!(resolved?.ok) && !(transcription?.status === 'ok' && !CONFIG.forwardVoiceAudio);
 
+  // Contacts are addressed as `name@<principal CID>`: a bare CID would be ambiguous once the
+  // peer principal holds several of this route's contacts.
   const targets: string[] = [];
-  if (cfg.peerCid) {
-    targets.push(cfg.peerCid);
+  if (peerAddress(cfg)) {
+    targets.push(peerAddress(cfg));
   } else {
     try {
-      for (const c of (await client.listContacts()).contacts) targets.push(c.container_id);
+      for (const c of (await client.listContacts()).contacts) targets.push(peerAddress({ peerCid: c.principalCid, peerName: c.name }));
     } catch (err) {
       log(`[${cfg.name}] list_contacts failed:`, String(err));
     }
@@ -783,13 +787,14 @@ async function forwardFilesToTelegram(conn: Connection): Promise<void> {
   }
 }
 
+// Receipt reactions follow the route's receipt settings, which are keyed by the bound proxy agent's
+// address (or the route-wide bucket while unbound). The wire ids identify the Telegram messages.
 async function applyReceiptReactions(
   conn: Connection,
-  senderCid: string,
   kind: ReceiptState,
   wireIds: string[],
 ): Promise<void> {
-  const settings = conn.map.settingsFor(senderCid || conn.cfg.peerCid);
+  const settings = conn.map.settingsFor(peerAddress(conn.cfg));
   if (!settings.receiptsEnabled) return;
   const emoji = emojiFor(kind, settings);
   if (!emoji) return;
@@ -810,7 +815,7 @@ async function syncReceiptHistory(conn: Connection): Promise<void> {
     await reconcileReceiptHistory(
       conn.client,
       retained,
-      (senderCid, kind, wireIds) => applyReceiptReactions(conn, senderCid, kind, wireIds),
+      (kind, wireIds) => applyReceiptReactions(conn, kind, wireIds),
     );
   } catch (err) {
     log(`[${conn.cfg.name}] receipt history reconciliation failed:`, String(err));
@@ -829,7 +834,7 @@ async function handleConnectorCommand(bot: Bot, conn: Connection | null, m: Tele
     }
     return true;
   }
-  const cid = conn.cfg.peerCid;
+  const cid = peerAddress(conn.cfg);
   let reply: string;
   switch (cmd.kind) {
     case 'help':
@@ -950,7 +955,7 @@ async function createConnection(args: {
   label: string;
   bio: string;
   payloadMode: PayloadMode;
-}): Promise<{ cid: string; invite: string; botUsername: string }> {
+}): Promise<{ cid: string; address: string; invite: string; botUsername: string }> {
   const bot = bots.get(args.botName);
   if (!bot) throw new Error(`no bot named "${args.botName}" — register it with add_bot`);
   let conn: Connection | null = null;
@@ -973,6 +978,7 @@ async function createConnection(args: {
       payloadMode: args.payloadMode,
       deniedMessage: DEFAULT_DENIED,
       peerCid: '',
+      peerName: '',
       // Minted once, here, and persisted. See ConnectionFile.leaseToken.
       leaseToken: randomBytes(24).toString('hex'),
       createdAt: new Date().toISOString(),
@@ -983,12 +989,10 @@ async function createConnection(args: {
     const conflict = registerRoute(conn);
     if (conflict) throw new Error(conflict);
 
-    // The daemon mints the identity, names it and binds it to THIS route's
-    // session. exposeLocal is false: a route identity is reached by invite, not
-    // by the host contact book.
-    const made = await client.createIdentity({
-      name: args.name, bio: args.bio, exposeLocal: false, localAutoAccept: true,
-    });
+    // The daemon creates the identity (actor type `application`) in its default
+    // principal, names it and binds it to THIS route's session. A route identity
+    // is reached by invite.
+    const made = await client.createIdentity({ name: args.name, type: 'application', bio: args.bio });
     identityCreated = true;
     ownedIdentityNames.add(args.name);
     daemonIdentityNames.add(args.name);
@@ -1001,7 +1005,10 @@ async function createConnection(args: {
     const invite = await client.generateInvite({});
     const key = isCatchAll(cfg.chatId) ? 'any chat' : chatKey(cfg.chatId, cfg.threadId || undefined);
     log(`[${args.name}] route created (bot ${botLabel(bot)}, ${key})`);
-    return { cid: made.info.cid, invite: invite.blob, botUsername: bot.username };
+    return {
+      cid: made.info.principalCid, address: `${args.name}@${made.info.principalCid}`,
+      invite: invite.blob, botUsername: bot.username,
+    };
   } catch (err) {
     // Roll back a completed create so a normal retry with the same name works.
     // A hard process crash between createIdentity and writeMeta can leave a
@@ -1213,11 +1220,13 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
   // Contacts are read from the daemon. The monitoring/control-plane fields this
   // used to report — controlPlaneCid, bound — are gone with messenger
   // manageability; nothing reports them because nothing can be bound any more.
-  let contacts: { name: string; cid: string }[] = [];
+  let contacts: { name: string; cid: string; address: string }[] = [];
   let cid: string | null = null;
   try {
-    contacts = (await conn.client.listContacts()).contacts.map((c) => ({ name: c.name, cid: c.container_id }));
-    cid = (await conn.client.currentIdentity()).cid;
+    contacts = (await conn.client.listContacts()).contacts.map((c) => ({
+      name: c.name, cid: c.principalCid, address: peerAddress({ peerCid: c.principalCid, peerName: c.name }),
+    }));
+    cid = (await conn.client.currentIdentity()).principalCid;
   } catch (err) {
     log(`[${conn.cfg.name}] reading route state from the daemon failed:`, String(err));
   }
@@ -1233,6 +1242,8 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
     payloadMode: conn.cfg.payloadMode,
     deniedMessage: conn.cfg.deniedMessage || DEFAULT_DENIED,
     peerCid: conn.cfg.peerCid || null,
+    peerName: conn.cfg.peerName || null,
+    peer: peerAddress(conn.cfg) || null,
     contacts,
     createdAt: conn.cfg.createdAt,
   };
