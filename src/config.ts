@@ -180,10 +180,5 @@ export function writeConfig(cfg: ConnectorConfig): string {
   // OURS_TG_STT_API_KEY. Mirror the token-at-rest hygiene used for bots.json.
   const onDisk: ConnectorConfig = { ...cfg, sttApiKey: cfg.sttApiKey ? `${cfg.sttApiKey.slice(0, 4)}…(set via env)` : '' };
   fs.writeFileSync(path, JSON.stringify(onDisk, null, 2) + '\n', { mode: 0o600 });
-  try {
-    fs.chmodSync(path, 0o600);
-  } catch {
-    /* best effort: platforms without POSIX modes */
-  }
   return path;
 }
