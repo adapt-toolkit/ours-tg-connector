@@ -1,7 +1,7 @@
 {
   "name": "@ours.network/tg-connector",
   "version": "2.1.3",
-  "description": "Bridge Telegram bots to ours.network agents \u2014 attaches to an already-running ours daemon and bridges one Telegram chat/topic to one agent per route. Run `ours-tg-connector add_new_connection`.",
+  "description": "Bridge Telegram bots to ours.network agents — attaches to an already-running ours daemon and bridges one Telegram chat/topic to one agent per route. Run `ours-tg-connector add_new_connection`.",
   "type": "module",
   "license": "FSL-1.1-Apache-2.0",
   "author": "Adapt Toolkit",
@@ -38,15 +38,15 @@
     "test:v1-lifecycle": "node tests/v1-lifecycle.integration.mjs cli"
   },
   "dependencies": {
-    "@ours.network/sdk": "7.0.0-nightly.1",
+    "@ours.network/sdk": "7.0.0-nightly.2",
     "undici": "^7.28.0"
   },
   "devDependencies": {
-    "@ours.network/cli": "7.0.0-nightly.1",
+    "@ours.network/cli": "7.0.0-nightly.2",
     "@types/node": "^20.14.0",
     "esbuild": "^0.24.2",
     "tsx": "^4.19.0",
     "typescript": "^5.5.4",
-    "@ours.network/daemon": "7.0.0-nightly.1"
+    "@ours.network/daemon": "7.0.0-nightly.2"
   }
 }
