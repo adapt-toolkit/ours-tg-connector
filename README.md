@@ -132,8 +132,14 @@ It goes through Fleet to the loopback control API:
    anything, and the sender gets no authority. A chat that sends several wrong
    codes is ignored for a while.
 3. **Confirm.** The App shows what was observed. `POST /pairings/<code>/confirm`
-   is the only call that creates the route. Replacing an existing route for
-   that chat needs `{"replace": true}`.
+   is the only call that creates the route. It carries `expectedRoute`: the
+   route the chat goes to now, as the person saw it (`replaces.route`), or
+   `null`. If the chat's binding differs by then, nothing changes and the answer
+   is `binding_changed` with the fresh state. Replacing also needs
+   `{"replace": true}`. A replacement changes the existing route in place (its
+   handler and who connected it), so the route keeps its name and Ours identity.
+   Confirming and cancelling one pairing are serialized: only one of them
+   consumes it. A failure leaves the earlier binding intact and the pairing open.
 
 The route delivers to the target's Ours identity on the same daemon from the
 start. Its bio says that messages come from the chat's participants, who are
