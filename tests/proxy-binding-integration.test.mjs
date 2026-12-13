@@ -236,7 +236,12 @@ try {
   assert.match(connector.output, /\[shared-dm\] proxy agent not bound \(restore\): the route has 2 contacts/);
   const ownerAfter = readMeta('owner-dm');
   assert.deepEqual([ownerAfter.peerCid, ownerAfter.peerName], [pa.cid, pa.name]);
-  assert.deepEqual(withoutPeer(ownerAfter), withoutPeer(JSON.parse(ownerBytes)), 'only the peer address changed');
+  // Binding the peer is a change of who handles the chat, so the binding revision moves by exactly one; nothing
+  // else in the route changes (the incarnation included).
+  const { bindingRevision: revisionAfter, ...restAfter } = withoutPeer(ownerAfter);
+  const { bindingRevision: revisionBefore, ...restBefore } = withoutPeer(JSON.parse(ownerBytes));
+  assert.deepEqual(restAfter, restBefore, 'only the peer address and its binding revision changed');
+  assert.equal(revisionAfter, (revisionBefore ?? 0) + 1, 'binding the peer moved the binding revision by exactly one');
   assert.deepEqual(readFileSync(metaPath('shared-dm')), sharedBytes, 'ambiguous route metadata untouched');
 
   assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'the bound PA passes authorization');
