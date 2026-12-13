@@ -147,6 +147,14 @@ handler.
 chat, and records it as **unverified**. It still needs the same confirmation.
 Pasted output authenticates no one.
 
+Each bot in `GET /bots` carries `healthy`. It becomes `false` with
+`error: "token_rejected"` once Telegram rejects the token, for example after it
+was revoked or regenerated in BotFather. `PATCH /bots/<name> {botToken}` repairs
+the bot in place. The new token must belong to the same bot (same `@username`)
+and is checked with `getMe` before anything changes. The bot's chats, routes and
+update offset are kept. Errors name no token: `invalid_token`, `other_bot`,
+`duplicate_token`, `bot_not_found`.
+
 ### Message envelope
 
 Each inbound Telegram message is forwarded to the agent as a single **JSON

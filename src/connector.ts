@@ -394,6 +394,25 @@ async function addBot(name: string, token: string): Promise<{ name: string; user
   return { name, username: me.username };
 }
 
+// Give a registered bot a new token (BotFather revoked or regenerated it). It must be the same bot (same @username):
+// its chats are bound to that bot. Validated with getMe before anything changes; routes, chats and the poll offset stay.
+async function replaceBotToken(name: string, token: string): Promise<{ name: string; username: string }> {
+  const bot = bots.get(name);
+  if (!bot) throw new Error(`no bot named "${name}"`);
+  for (const b of bots.values()) if (b !== bot && b.token === token) throw new Error(`that token is already registered as bot "${b.name}"`);
+  const probe = new TelegramClient(token, CONFIG.pollTimeoutSec, (m) => log(`[bot ${name}] tg: ${m}`), TG_NET);
+  const me = await probe.getMe(); // throws on a bad token: nothing changed
+  if (bot.username && me.username.toLowerCase() !== bot.username.toLowerCase())
+    throw new Error(`other_bot: that token belongs to @${me.username}, not @${bot.username}`);
+  bot.token = token;
+  bot.username = me.username;
+  bot.tg.replaceToken(token);
+  saveBotRegistry();
+  activateBot(bot);
+  log(`bot "${name}" token replaced (@${me.username})`);
+  return { name, username: me.username };
+}
+
 // Delete a registered bot. Refused while any route still rides on it (the caller
 // is told which routes to remove first).
 function removeBot(name: string): string | null {
@@ -1256,6 +1275,8 @@ function describeBot(bot: Bot): Record<string, unknown> {
       connectedBy: c.cfg.connectedBy ?? null, createdAt: c.cfg.createdAt,
     })),
     polling: bot.pollHandle !== null,
+    // False once Telegram rejects the token (revoked or regenerated in BotFather); repaired by replacing the token.
+    ...bot.tg.health(),
     createdAt: bot.createdAt,
   };
 }
@@ -1412,6 +1433,19 @@ function startControlServer(): void {
       }
 
       const botDelMatch = url.pathname.match(/^\/bots\/(.+)$/);
+      if (req.method === 'PATCH' && botDelMatch) {
+        const body = (await readBody(req)) as Record<string, unknown>;
+        const botToken = String(body.botToken ?? '').trim();
+        if (!botToken) return sendJson(res, 400, { ok: false, error: 'botToken is required' });
+        try {
+          return sendJson(res, 200, { ok: true, ...(await replaceBotToken(decodeURIComponent(botDelMatch[1]), botToken)) });
+        } catch (err) {
+          const msg = String((err as Error).message ?? err);
+          // Never echo the token: the messages above name bots only.
+          return sendJson(res, msg.startsWith('no bot') ? 404 : /already registered/.test(msg) ? 409 : 400,
+            { ok: false, error: msg.startsWith('other_bot') ? 'other_bot' : /already registered/.test(msg) ? 'duplicate_token' : msg.startsWith('no bot') ? 'bot_not_found' : 'invalid_token' });
+        }
+      }
       if (req.method === 'DELETE' && botDelMatch) {
         const name = decodeURIComponent(botDelMatch[1]);
         const fail = removeBot(name);

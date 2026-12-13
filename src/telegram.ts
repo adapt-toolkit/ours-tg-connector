@@ -424,8 +424,11 @@ export class TelegramClient {
   private readonly dispatcher: Agent;
   private readonly fetchImpl: FetchLike;
 
+  /** The last getUpdates failure Telegram reported for this token (401/404: revoked or wrong); cleared on success. */
+  private failure: { status: number; at: number } | null = null;
+
   constructor(
-    private readonly token: string,
+    private token: string,
     private readonly pollTimeoutSec: number,
     private readonly log: (msg: string) => void,
     net: Partial<TelegramNetOptions> = {},
@@ -435,6 +438,22 @@ export class TelegramClient {
     this.net = { ...DEFAULT_NET_OPTIONS, ...net };
     this.dispatcher = buildTelegramDispatcher(this.net);
     this.fetchImpl = fetchImpl;
+  }
+
+  /** Whether this bot is receiving messages: false once Telegram rejects its token, until a poll succeeds again. */
+  health(): { healthy: boolean; error?: string } {
+    if (!this.failure) return { healthy: true };
+    return { healthy: false, error: this.failure.status === 401 || this.failure.status === 404 ? 'token_rejected' : `http_${this.failure.status}` };
+  }
+
+  /**
+   * Use a new token for the same bot (BotFather revoked or regenerated it). The running poll loop picks it up on its
+   * next request: the in-flight long-poll is cut short. The update offset is kept (update ids belong to the bot).
+   */
+  replaceToken(token: string): void {
+    this.token = token;
+    this.failure = null;
+    this.aborter?.abort();
   }
 
   private url(method: string): string {
@@ -753,10 +772,13 @@ export class TelegramClient {
         }, false);
         clearTimeout(timer);
         if (!resp.ok) {
+          // Only a rejected token makes the bot unhealthy; other failures are transient.
+          if (resp.status === 401 || resp.status === 404) this.failure = { status: resp.status, at: Date.now() };
           this.log(`getUpdates HTTP ${resp.status}; backing off`);
           await sleep(3000);
           continue;
         }
+        this.failure = null;
         const body = (await resp.json()) as { ok: boolean; result?: RawUpdate[]; description?: string };
         if (!body.ok || !body.result) {
           this.log(`getUpdates not ok: ${body.description ?? 'unknown'}; backing off`);
