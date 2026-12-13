@@ -11,6 +11,14 @@ const fetchImpl = async (url, init) => {
   seen.push(token);
   if (init?.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
   if (token !== accept) return new Response(JSON.stringify({ ok: false, description: 'Unauthorized' }), { status: 401 });
+  // Like Telegram's long poll, an accepted getUpdates with nothing to deliver holds the request open (briefly here),
+  // ending early only when the poll aborts it. An immediate empty answer never yields to timers (the mock does no
+  // I/O), so the poll loop spun and starved this test's own timers (V4C: hung at 100% CPU after the token repair).
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 50);
+    init?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+  if (init?.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
   return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
 };
 
