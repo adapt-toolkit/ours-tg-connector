@@ -201,6 +201,23 @@ console.log('\n=== outbound: a cut never splits an emoji ===');
   eq(mdPieces.join(''), md, 'the Markdown split loses nothing');
 }
 
+console.log('\n=== outbound: a preferred cut at the exact limit still fits ===');
+{
+  // The space or newline right after a full piece stays with that piece: it must not push it over the limit.
+  for (const [sep, name] of [[' ', 'space'], ['\n', 'newline']]) {
+    const text = `${'x'.repeat(TELEGRAM_TEXT_LIMIT)}${sep}y`;
+    const pieces = splitForMarkdownV2(text);
+    assert(pieces.length >= 2, `a ${name} right after the limit still splits the message`);
+    assert(pieces.every((p) => toMarkdownV2(p).length <= TELEGRAM_TEXT_LIMIT), `every piece fits once rendered (${name} at the limit)`);
+    eq(pieces.join(''), text, `the split loses nothing (${name} at the limit)`);
+    const early = `${'x'.repeat(TELEGRAM_TEXT_LIMIT - 1)}${sep}${'y'.repeat(10)}`;
+    const earlyPieces = splitForMarkdownV2(early);
+    assert(earlyPieces.every((p) => toMarkdownV2(p).length <= TELEGRAM_TEXT_LIMIT), `every piece fits once rendered (${name} just inside the limit)`);
+    eq(earlyPieces[0], `${'x'.repeat(TELEGRAM_TEXT_LIMIT - 1)}${sep}`, `a ${name} just inside the limit is still the preferred cut`);
+    eq(earlyPieces.join(''), early, `the split loses nothing (${name} just inside the limit)`);
+  }
+}
+
 console.log('\n=== the mandatory fallback trigger ===');
 {
   assert(isParseEntitiesError(new Error("Bad Request: can't parse entities: unexpected end")), "Telegram's \"can't parse entities\" is recognised");

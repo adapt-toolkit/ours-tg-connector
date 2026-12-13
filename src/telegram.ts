@@ -939,9 +939,12 @@ export function splitForMarkdownV2(text: string, limit = TELEGRAM_TEXT_LIMIT): s
       if (toMarkdownV2(rest.slice(0, mid)).length <= limit) { fit = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
-    const nl = rest.lastIndexOf('\n', fit);
-    const sp = rest.lastIndexOf(' ', fit);
-    const cut = nl > fit / 2 ? nl + 1 : sp > fit / 2 ? sp + 1 : safeCut(rest, fit);
+    // A preferred cut keeps its newline or space at the end of the piece, so it must lie strictly before `fit`;
+    // it is used only when that piece still fits once rendered.
+    const nl = rest.lastIndexOf('\n', fit - 1);
+    const sp = rest.lastIndexOf(' ', fit - 1);
+    const preferred = nl > fit / 2 ? nl + 1 : sp > fit / 2 ? sp + 1 : 0;
+    const cut = preferred && toMarkdownV2(rest.slice(0, preferred)).length <= limit ? preferred : safeCut(rest, fit);
     out.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }
