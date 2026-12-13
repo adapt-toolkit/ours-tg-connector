@@ -424,8 +424,11 @@ export class TelegramClient {
   private readonly dispatcher: Agent;
   private readonly fetchImpl: FetchLike;
 
+  /** The last getUpdates failure Telegram reported for this token (401/404: revoked or wrong); cleared on success. */
+  private failure: { status: number; at: number } | null = null;
+
   constructor(
-    private readonly token: string,
+    private token: string,
     private readonly pollTimeoutSec: number,
     private readonly log: (msg: string) => void,
     net: Partial<TelegramNetOptions> = {},
@@ -435,6 +438,22 @@ export class TelegramClient {
     this.net = { ...DEFAULT_NET_OPTIONS, ...net };
     this.dispatcher = buildTelegramDispatcher(this.net);
     this.fetchImpl = fetchImpl;
+  }
+
+  /** Whether this bot is receiving messages: false once Telegram rejects its token, until a poll succeeds again. */
+  health(): { healthy: boolean; error?: string } {
+    if (!this.failure) return { healthy: true };
+    return { healthy: false, error: this.failure.status === 401 || this.failure.status === 404 ? 'token_rejected' : `http_${this.failure.status}` };
+  }
+
+  /**
+   * Use a new token for the same bot (BotFather revoked or regenerated it). The running poll loop picks it up on its
+   * next request: the in-flight long-poll is cut short. The update offset is kept (update ids belong to the bot).
+   */
+  replaceToken(token: string): void {
+    this.token = token;
+    this.failure = null;
+    this.aborter?.abort();
   }
 
   private url(method: string): string {
@@ -459,6 +478,16 @@ export class TelegramClient {
       throw new Error(`getMe failed: ${body.description ?? `HTTP ${resp.status}`}`);
     }
     return { id: body.result.id, username: body.result.username };
+  }
+
+  // The bot's view of a chat (it must be a member): its type and title. Proves the bot can reach the chat, nothing
+  // about who sent its id.
+  async getChat(chatId: number | string): Promise<{ id: string; type: string; title: string }> {
+    const resp = await this.tgFetch(this.url('getChat') + `?chat_id=${encodeURIComponent(String(chatId))}`);
+    const body = (await resp.json()) as { ok: boolean; result?: { id: number; type: string; title?: string; first_name?: string; last_name?: string }; description?: string };
+    if (!body.ok || !body.result) throw new Error(`getChat failed: ${body.description ?? `HTTP ${resp.status}`}`);
+    const r = body.result;
+    return { id: String(r.id), type: r.type, title: r.title ?? [r.first_name, r.last_name].filter(Boolean).join(' ') };
   }
 
   // Deliver text to a chat, optionally into a specific forum topic. Passing a
@@ -743,10 +772,13 @@ export class TelegramClient {
         }, false);
         clearTimeout(timer);
         if (!resp.ok) {
+          // Only a rejected token makes the bot unhealthy; other failures are transient.
+          if (resp.status === 401 || resp.status === 404) this.failure = { status: resp.status, at: Date.now() };
           this.log(`getUpdates HTTP ${resp.status}; backing off`);
           await sleep(3000);
           continue;
         }
+        this.failure = null;
         const body = (await resp.json()) as { ok: boolean; result?: RawUpdate[]; description?: string };
         if (!body.ok || !body.result) {
           this.log(`getUpdates not ok: ${body.description ?? 'unknown'}; backing off`);
@@ -872,10 +904,23 @@ export function parseWidgetQuery(updateId: number, q: RawWidgetQuery): TelegramW
   };
 }
 
-function chunkText(text: string, size: number): string[] {
+// A cut at UTF-16 index `i` that does not split a surrogate pair (an emoji or other astral character): moved one
+// unit back when it would fall between the pair's halves.
+function safeCut(text: string, i: number): number {
+  if (i <= 0 || i >= text.length) return i;
+  const hi = text.charCodeAt(i - 1), lo = text.charCodeAt(i);
+  return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff && i > 1 ? i - 1 : i;
+}
+
+// Plain text in pieces of at most `size` UTF-16 units, never splitting a character; the pieces join back to `text`.
+export function chunkText(text: string, size: number): string[] {
   if (text.length <= size) return [text];
   const out: string[] = [];
-  for (let i = 0; i < text.length; i += size) out.push(text.slice(i, i + size));
+  for (let i = 0; i < text.length;) {
+    const end = safeCut(text, Math.min(i + size, text.length));
+    out.push(text.slice(i, end));
+    i = end;
+  }
   return out;
 }
 
@@ -894,9 +939,12 @@ export function splitForMarkdownV2(text: string, limit = TELEGRAM_TEXT_LIMIT): s
       if (toMarkdownV2(rest.slice(0, mid)).length <= limit) { fit = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
-    const nl = rest.lastIndexOf('\n', fit);
-    const sp = rest.lastIndexOf(' ', fit);
-    const cut = nl > fit / 2 ? nl + 1 : sp > fit / 2 ? sp + 1 : fit;
+    // A preferred cut keeps its newline or space at the end of the piece, so it must lie strictly before `fit`;
+    // it is used only when that piece still fits once rendered.
+    const nl = rest.lastIndexOf('\n', fit - 1);
+    const sp = rest.lastIndexOf(' ', fit - 1);
+    const preferred = nl > fit / 2 ? nl + 1 : sp > fit / 2 ? sp + 1 : 0;
+    const cut = preferred && toMarkdownV2(rest.slice(0, preferred)).length <= limit ? preferred : safeCut(rest, fit);
     out.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }

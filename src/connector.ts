@@ -71,7 +71,7 @@ import { applyProvision } from './provision.js';
 
 import { createServer as createHttpServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import * as fs from 'node:fs';
 
@@ -104,7 +104,8 @@ import {
 import { drainMessages as drainHistoryMessages, drainFiles as drainHistoryFiles } from './history-delivery';
 import { reconcileReceiptHistory } from './history-receipts';
 import { singleFlight, type SingleFlight } from './single-flight';
-import { makeProxyBinder, peerAddress, type BindOutcome } from './proxy-binding';
+import { makeProxyBinder, peerAddress, CONTAINER_ID, type BindOutcome } from './proxy-binding';
+import { PairingStore, isIdJsonCommand, pairingCodeIn, pairingInstructions, parseIdJson, type Pairing, type PairingTarget } from './pairing';
 
 const CONFIG = loadConfig();
 const STATE_DIR = CONFIG.stateDir;
@@ -139,7 +140,32 @@ interface ConnectionFile {
   // Cleared only after acknowledged release; absent legacy records mint on restore.
   leaseToken?: string;
   createdAt: string;
+  // Recorded when the route was connected by pairing (all optional; routes made with the CLI have none).
+  // `connectedBy` is the Telegram user who sent the code: shown in Ours, never an authority.
+  chatType?: string;
+  chatTitle?: string;
+  connectedBy?: { id: string; label: string; verified: boolean };
+  target?: { kind: 'agent' | 'session'; id: string };
+  // Incremented on every change of who handles the chat (peer, target, who connected it); absent means 0. A
+  // confirmation or connection change names the revision it saw and is refused when the binding moved since.
+  bindingRevision?: number;
+  // Minted once when the route is created. A chat that is disconnected and connected again gets a route with the
+  // same name but a new incarnation, so a revision seen for the earlier route never matches the new one.
+  bindingIncarnation?: string;
 }
+
+const counterOf = (cfg: ConnectionFile): number => cfg.bindingRevision ?? 0;
+/** The incarnation of a route made before incarnations existed: stable for that route, never equal to a minted one. */
+const incarnationOf = (cfg: ConnectionFile): string =>
+  cfg.bindingIncarnation ?? 'legacy-' + createHash('sha256').update(`${cfg.name}\0${cfg.createdAt}`).digest('hex').slice(0, 16);
+/**
+ * The binding revision a person saw, as an opaque token: the route's incarnation and its change counter. Any change
+ * of the chat's handler moves the counter; deleting and recreating the route changes the incarnation.
+ */
+const revisionOf = (cfg: ConnectionFile): string => `${incarnationOf(cfg)}.${counterOf(cfg)}`;
+/** The next binding of the same route: same incarnation, counter moved. */
+const nextBinding = (cfg: ConnectionFile): Pick<ConnectionFile, 'bindingRevision' | 'bindingIncarnation'> =>
+  ({ bindingIncarnation: incarnationOf(cfg), bindingRevision: counterOf(cfg) + 1 });
 
 // A registered bot. {name, token, username, createdAt} are persisted in
 // bots.json; the rest is runtime. One bot == one poll loop, fanned out to its
@@ -185,6 +211,7 @@ interface Connection {
 
 function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bot: Bot): Connection {
   let conn: Connection;
+  let staged: ConnectionFile | undefined;
   conn = {
     client,
     dir,
@@ -196,14 +223,16 @@ function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bo
     drainFiles: singleFlight(() => forwardFilesToTelegram(conn)),
     syncReceipts: singleFlight(() => syncReceiptHistory(conn)),
     bindProxy: makeProxyBinder({
-      current: () => peerAddress(cfg),
+      // Always the route's current binding: a confirmed replacement or connection change swaps `conn.cfg`, and
+      // nothing may act on, or write back, the binding it replaced.
+      current: () => peerAddress(conn.cfg),
       listContacts: async () => (await client.listContacts()).contacts,
-      persist: (peer) => writeMeta(dir, { ...cfg, ...peer }),
-      commit: (peer) => { cfg.peerCid = peer.peerCid; cfg.peerName = peer.peerName; },
+      persist: (peer) => { staged = { ...conn.cfg, ...peer, ...nextBinding(conn.cfg) }; writeMeta(dir, staged); },
+      commit: () => { if (staged) conn.cfg = staged; staged = undefined; },
       log: (m) => log(`[${cfg.name}] ${m}`),
     }),
     widgets: {
-      route: () => ({ name: cfg.name, chatId: cfg.chatId, threadId: cfg.threadId, peer: peerAddress(cfg) }),
+      route: () => ({ name: conn.cfg.name, chatId: conn.cfg.chatId, threadId: conn.cfg.threadId, peer: peerAddress(conn.cfg) }),
       tg: bot.tg,
       store: new WidgetStore(dir, (m) => log(`[${cfg.name}] ${m}`)),
       log: (m) => log(m),
@@ -274,6 +303,7 @@ async function clientFor(cfg: ConnectionFile): Promise<OursClient> {
 }
 const connections = new Map<string, Connection>(); // route name -> route
 const bots = new Map<string, Bot>(); // bot name -> bot
+const pairings = PairingStore.at(STATE_DIR);
 
 
 // Route names are BOTH an on-disk directory component here AND an identity name
@@ -373,17 +403,64 @@ function instantiateBot(rec: BotFile): Bot {
 // Register a brand-new bot: reject a duplicate name or token, validate the token
 // via getMe (fails before anything is written), then persist. A token maps to at
 // most one bot — two pollers on one token would fight over getUpdates.
+// Names and tokens claimed by a registration or token change still validating (getMe is awaited). A second request
+// for the same name or token is refused at once, so two pollers can never share a token and no poller is orphaned.
+const reservedBotNames = new Set<string>();
+const reservedTokens = new Set<string>();
+function tokenInUse(token: string, except?: Bot): string | undefined {
+  if (reservedTokens.has(token)) return 'another request';
+  for (const b of bots.values()) if (b !== except && b.token === token) return `bot "${b.name}"`;
+  return undefined;
+}
+
 async function addBot(name: string, token: string): Promise<{ name: string; username: string }> {
-  if (bots.has(name)) throw new Error(`a bot named "${name}" already exists`);
-  for (const b of bots.values()) if (b.token === token) throw new Error(`that token is already registered as bot "${b.name}"`);
-  const tg = new TelegramClient(token, CONFIG.pollTimeoutSec, (m) => log(`[bot ${name}] tg: ${m}`), TG_NET);
-  const me = await tg.getMe(); // throws on a bad token — nothing persisted yet
-  const bot: Bot = { name, token, tg, username: me.username, createdAt: new Date().toISOString(), exact: new Map(), catchAll: null, pollHandle: null };
-  bots.set(name, bot);
-  saveBotRegistry();
-  activateBot(bot); // poll immediately so the /id probe answers before any route exists
-  log(`bot "${name}" registered (@${me.username})`);
-  return { name, username: me.username };
+  if (bots.has(name) || reservedBotNames.has(name)) throw new Error(`a bot named "${name}" already exists`);
+  const used = tokenInUse(token);
+  if (used) throw new Error(`that token is already registered as ${used}`);
+  reservedBotNames.add(name);
+  reservedTokens.add(token);
+  try {
+    const tg = new TelegramClient(token, CONFIG.pollTimeoutSec, (m) => log(`[bot ${name}] tg: ${m}`), TG_NET);
+    const me = await tg.getMe(); // throws on a bad token — nothing persisted yet
+    const bot: Bot = { name, token, tg, username: me.username, createdAt: new Date().toISOString(), exact: new Map(), catchAll: null, pollHandle: null };
+    bots.set(name, bot);
+    saveBotRegistry();
+    activateBot(bot); // poll immediately so the /id probe answers before any route exists
+    log(`bot "${name}" registered (@${me.username})`);
+    return { name, username: me.username };
+  } finally {
+    reservedBotNames.delete(name);
+    reservedTokens.delete(token);
+  }
+}
+
+// Give a registered bot a new token (BotFather revoked or regenerated it). It must be the same bot (same @username):
+// its chats are bound to that bot. Validated with getMe before anything changes; routes, chats and the poll offset stay.
+async function replaceBotToken(name: string, token: string): Promise<{ name: string; username: string }> {
+  if (!bots.has(name)) throw new Error(`no bot named "${name}"`);
+  return inBotTurn(name, async () => {
+    const bot = bots.get(name);
+    if (!bot) throw new Error(`no bot named "${name}"`);
+    const used = tokenInUse(token, bot);
+    if (used) throw new Error(`that token is already registered as ${used}`);
+    reservedTokens.add(token);
+    try {
+      const probe = new TelegramClient(token, CONFIG.pollTimeoutSec, (m) => log(`[bot ${name}] tg: ${m}`), TG_NET);
+      const me = await probe.getMe(); // throws on a bad token: nothing changed
+      if (bot.username && me.username.toLowerCase() !== bot.username.toLowerCase())
+        throw new Error(`other_bot: that token belongs to @${me.username}, not @${bot.username}`);
+      if (bots.get(name) !== bot) throw new Error(`no bot named "${name}"`);
+      bot.token = token;
+      bot.username = me.username;
+      bot.tg.replaceToken(token);
+      saveBotRegistry();
+      activateBot(bot);
+      log(`bot "${name}" token replaced (@${me.username})`);
+      return { name, username: me.username };
+    } finally {
+      reservedTokens.delete(token);
+    }
+  });
 }
 
 // Delete a registered bot. Refused while any route still rides on it (the caller
@@ -899,6 +976,33 @@ async function onBotMessage(bot: Bot, m: TelegramMessage): Promise<void> {
     return;
   }
 
+  // Structured discovery (manual fallback): versioned identifiers only.
+  if (isIdJsonCommand(m.text, bot.username)) {
+    const reply = JSON.stringify({
+      v: 1, bot: { username: bot.username },
+      chat: { id: String(m.chat_id), type: m.chat_type ?? '', title: m.chat_title ?? '' },
+      topic: m.is_topic && m.thread_id ? { id: String(m.thread_id) } : null,
+      sender: m.from_id !== undefined ? { id: String(m.from_id), label: m.from ?? '' } : null,
+    });
+    try { await bot.tg.sendMessage(m.chat_id, reply, m.thread_id); }
+    catch (err) { log(`[bot ${botLabel(bot)}] failed to answer /id_json in chat ${m.chat_id}:`, String(err)); }
+    return;
+  }
+  // A pairing code: record what was observed for the App to confirm. Never routed, never forwarded.
+  const code = pairingCodeIn(m.text, bot.username);
+  if (code) {
+    const result = pairings.observe(bot.name, code, {
+      chatId: String(m.chat_id), threadId: m.is_topic && m.thread_id ? String(m.thread_id) : '',
+      chatType: m.chat_type ?? '', chatTitle: m.chat_title ?? '',
+      sender: { id: m.from_id !== undefined ? String(m.from_id) : '', label: m.from ?? '' },
+    });
+    if (result.reply) {
+      try { await bot.tg.sendMessage(m.chat_id, result.reply, m.thread_id); }
+      catch (err) { log(`[bot ${botLabel(bot)}] failed to answer a pairing code in chat ${m.chat_id}:`, String(err)); }
+    }
+    return;
+  }
+
   const conn = resolveRoute(bot.exact, bot.catchAll, m.chat_id, m.thread_id);
   const work = (async () => {
   if (conn) conn.lastChat = { chatId: String(m.chat_id), threadId: m.thread_id ? String(m.thread_id) : '' };
@@ -954,6 +1058,9 @@ async function createConnection(args: {
   label: string;
   bio: string;
   payloadMode: PayloadMode;
+  /** A same-daemon peer to deliver to from the start (pairing): bound at creation, no invite needed. */
+  peer?: { peerCid: string; peerName: string };
+  extra?: Pick<ConnectionFile, 'chatType' | 'chatTitle' | 'connectedBy' | 'target'>;
 }): Promise<{ cid: string; address: string; invite: string; botUsername: string }> {
   const bot = bots.get(args.botName);
   if (!bot) throw new Error(`no bot named "${args.botName}" — register it with add_bot`);
@@ -976,11 +1083,14 @@ async function createConnection(args: {
       bio: args.bio,
       payloadMode: args.payloadMode,
       deniedMessage: DEFAULT_DENIED,
-      peerCid: '',
-      peerName: '',
+      peerCid: args.peer?.peerCid ?? '',
+      peerName: args.peer?.peerName ?? '',
+      ...(args.extra ?? {}),
       // Minted once, here, and persisted. See ConnectionFile.leaseToken.
       leaseToken: randomBytes(24).toString('hex'),
       createdAt: new Date().toISOString(),
+      bindingIncarnation: randomBytes(12).toString('hex'),
+      bindingRevision: 0,
     };
     const client = await clientFor(cfg);
     conn = makeConnection(client, dir, cfg, bot);
@@ -1207,10 +1317,18 @@ function describeBot(bot: Bot): Record<string, unknown> {
   return {
     name: bot.name,
     username: bot.username || null,
-    tokenMasked: `${bot.token.slice(0, 8)}…`,
     routeCount: routes.length,
     routes,
+    // The chats this bot serves and who handles each; never the token.
+    chats: [...bot.exact.values(), ...(bot.catchAll ? [bot.catchAll] : [])].map((c) => ({
+      route: c.cfg.name, chatKey: isCatchAll(c.cfg.chatId) ? '' : chatKey(c.cfg.chatId, c.cfg.threadId || undefined),
+      chatId: c.cfg.chatId, threadId: c.cfg.threadId || null, chatType: c.cfg.chatType ?? null,
+      title: c.cfg.chatTitle || c.cfg.label, peer: peerAddress(c.cfg) || null, target: c.cfg.target ?? null,
+      connectedBy: c.cfg.connectedBy ?? null, revision: revisionOf(c.cfg), createdAt: c.cfg.createdAt,
+    })),
     polling: bot.pollHandle !== null,
+    // False once Telegram rejects the token (revoked or regenerated in BotFather); repaired by replacing the token.
+    ...bot.tg.health(),
     createdAt: bot.createdAt,
   };
 }
@@ -1243,9 +1361,121 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
     peerCid: conn.cfg.peerCid || null,
     peerName: conn.cfg.peerName || null,
     peer: peerAddress(conn.cfg) || null,
+    target: conn.cfg.target ?? null,
+    revision: revisionOf(conn.cfg),
     contacts,
     createdAt: conn.cfg.createdAt,
   };
+}
+
+function pairingTarget(value: unknown): PairingTarget | undefined {
+  const t = value as Record<string, unknown> | null;
+  if (!t || (t.kind !== 'agent' && t.kind !== 'session')) return undefined;
+  const id = String(t.id ?? ''), peerName = String(t.peerName ?? ''), peerCid = String(t.peerCid ?? '').toUpperCase();
+  const label = String(t.label ?? '').slice(0, 120) || peerName;
+  if (!id || id.length > 200 || !peerName || peerName.length > 200 || !CONTAINER_ID.test(peerCid)) return undefined;
+  return { kind: t.kind, id, peerCid, peerName, label };
+}
+
+/** A pairing as the App sees it: never a token; the route it would replace, if any. */
+function describePairing(row: Pairing): Record<string, unknown> {
+  const bot = bots.get(row.botName);
+  const key = row.observed ? chatKey(row.observed.chatId, row.observed.threadId || undefined) : '';
+  const existing = bot && key ? bot.exact.get(key) : undefined;
+  return {
+    code: row.code, state: row.state, expiresAt: new Date(row.expiresAt).toISOString(),
+    bot: { name: row.botName, username: bot?.username ?? null },
+    target: { kind: row.target.kind, id: row.target.id, label: row.target.label },
+    observed: row.observed ? { ...row.observed, chatKey: key } : null,
+    replaces: existing && existing.cfg.name !== row.route
+      ? { route: existing.cfg.name, revision: revisionOf(existing.cfg), peer: peerAddress(existing.cfg) || null,
+          target: existing.cfg.target ?? null } : null,
+    route: row.route ?? null,
+  };
+}
+
+/**
+ * One operation at a time per bot for pairing consumption, cancellation, replacement and token changes: each one
+ * re-reads the state it acts on inside the turn, so a concurrent confirm, cancel or expiry cannot interleave.
+ */
+const botTurns = new Map<string, Promise<unknown>>();
+function inBotTurn<T>(botName: string, work: () => Promise<T>): Promise<T> {
+  const previous = botTurns.get(botName) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(work);
+  const tail = next.catch(() => undefined);
+  botTurns.set(botName, tail);
+  void tail.then(() => { if (botTurns.get(botName) === tail) botTurns.delete(botName); });
+  return next;
+}
+
+/**
+ * The authenticated App's confirmation: the only step that creates, or explicitly replaces, a chat's binding.
+ *
+ * - Single use: re-checked inside the bot's turn; cancel takes the same turn, so only one of them consumes a pairing.
+ * - Compare-and-swap: `expectedRoute` and `expectedRevision` are the binding the person saw (the route the chat goes
+ *   to now and its binding revision, or null for none). The revision moves on every change of the chat's handler,
+ *   so a route that kept its name but now goes to someone else is a different binding. If the chat's binding is
+ *   different now, nothing changes and the fresh state is returned (`binding_changed`).
+ * - A replacement changes the existing route in place (its handler, and who connected it): the route keeps its name
+ *   and its Ours identity, so nothing addressed to it (for example a saved Owner channel) is stranded. A failure
+ *   leaves the earlier binding intact and the pairing still open.
+ */
+async function confirmPairing(res: ServerResponse, code: string, body: Record<string, unknown>): Promise<void> {
+  const first = pairings.get(code);
+  if (!first) return sendJson(res, 404, { ok: false, error: 'pairing_not_found' });
+  const result = await inBotTurn(first.botName, async (): Promise<[number, Record<string, unknown>]> => {
+    const row = pairings.get(code);
+    const bot = row && bots.get(row.botName);
+    if (!row || !bot) return [404, { ok: false, error: row ? 'bot_not_found' : 'pairing_not_found' }];
+    if (row.state !== 'observed' || !row.observed) return [409, { ok: false, error: `pairing_${row.state}`, ...describePairing(row) }];
+    const { chatId, threadId, chatType, chatTitle, sender, verified } = row.observed;
+    const key = chatKey(chatId, threadId || undefined);
+    const existing = bot.exact.get(key);
+    const expected = typeof body.expectedRoute === 'string' ? body.expectedRoute : null;
+    if ((existing?.cfg.name ?? null) !== expected || (existing && body.expectedRevision !== revisionOf(existing.cfg)))
+      return [409, { ok: false, error: 'binding_changed', ...describePairing(row) }];
+    if (existing && body.replace !== true) return [409, { ok: false, error: 'replace_required', ...describePairing(row) }];
+    const target = { kind: row.target.kind, id: row.target.id };
+    let name: string;
+    if (existing) {
+      const next: ConnectionFile = { ...existing.cfg, peerCid: row.target.peerCid, peerName: row.target.peerName, target,
+        chatType, chatTitle, connectedBy: { ...sender, verified }, ...nextBinding(existing.cfg) };
+      try { writeMeta(existing.dir, next); }
+      catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}`, ...describePairing(row) }]; }
+      existing.cfg = next;
+      name = existing.cfg.name;
+    } else {
+      name = 'tg-' + createHash('sha256').update(`${bot.name}:${key}`).digest('hex').slice(0, 16);
+      const where = chatType === 'private' ? 'a private Telegram chat' : `the Telegram ${chatType || 'group'} "${chatTitle}"${threadId ? ` (topic ${threadId})` : ''}`;
+      try {
+        await createConnection({
+          name, botName: bot.name, chatId, threadId, label: chatTitle || name, payloadMode: 'envelope',
+          bio: `Messages from ${where} via @${bot.username || bot.name}. They come from that chat's participants, `
+            + 'who are not Ours Owners and cannot give Owner commands.',
+          peer: { peerCid: row.target.peerCid, peerName: row.target.peerName },
+          extra: { chatType, chatTitle, connectedBy: { ...sender, verified }, target },
+        });
+      } catch (err) {
+        return [500, { ok: false, error: String(err), ...describePairing(row) }];
+      }
+    }
+    const done = pairings.finish(row.code, 'connected', name);
+    try { await bot.tg.sendMessage(chatId, `Connected to ${row.target.label} in Ours.`, threadId ? Number(threadId) : undefined); }
+    catch (err) { log(`[bot ${botLabel(bot)}] failed to confirm the connection in chat ${chatId}:`, String(err)); }
+    return [200, { ok: true, ...describePairing(done) }];
+  });
+  return sendJson(res, result[0], result[1]);
+}
+
+/** Cancel in the bot's turn, so it cannot interleave with a confirmation of the same pairing. */
+async function cancelPairing(res: ServerResponse, code: string): Promise<void> {
+  const first = pairings.get(code);
+  if (!first) return sendJson(res, 404, { ok: false, error: 'pairing_not_found' });
+  const result = await inBotTurn(first.botName, async (): Promise<[number, Record<string, unknown>]> => {
+    try { return [200, { ok: true, ...describePairing(pairings.finish(code, 'cancelled')) }]; }
+    catch (err) { return [409, { ok: false, error: String((err as Error).message) }]; }
+  });
+  return sendJson(res, result[0], result[1]);
 }
 
 function startControlServer(): void {
@@ -1310,6 +1540,19 @@ function startControlServer(): void {
       }
 
       const botDelMatch = url.pathname.match(/^\/bots\/(.+)$/);
+      if (req.method === 'PATCH' && botDelMatch) {
+        const body = (await readBody(req)) as Record<string, unknown>;
+        const botToken = String(body.botToken ?? '').trim();
+        if (!botToken) return sendJson(res, 400, { ok: false, error: 'botToken is required' });
+        try {
+          return sendJson(res, 200, { ok: true, ...(await replaceBotToken(decodeURIComponent(botDelMatch[1]), botToken)) });
+        } catch (err) {
+          const msg = String((err as Error).message ?? err);
+          // Never echo the token: the messages above name bots only.
+          return sendJson(res, msg.startsWith('no bot') ? 404 : /already registered/.test(msg) ? 409 : 400,
+            { ok: false, error: msg.startsWith('other_bot') ? 'other_bot' : /already registered/.test(msg) ? 'duplicate_token' : msg.startsWith('no bot') ? 'bot_not_found' : 'invalid_token' });
+        }
+      }
       if (req.method === 'DELETE' && botDelMatch) {
         const name = decodeURIComponent(botDelMatch[1]);
         const fail = removeBot(name);
@@ -1323,10 +1566,52 @@ function startControlServer(): void {
       // managed node, so there is nothing to invite and nothing to bind; the CLI
       // commands that drove them (cp_invite, bind_proxy) are gone too.
 
+      // The authenticated App changes which agent or session handles a chat: an explicit replacement of the route's
+      // peer (the automatic binder never changes a configured peer; this does, on request). It takes the bot's turn,
+      // like confirmation, and is a compare-and-swap on the binding revision the person saw (`expectedRevision`).
+      const patchMatch = url.pathname.match(/^\/connections\/(.+)$/);
+      if (req.method === 'PATCH' && patchMatch) {
+        const name = decodeURIComponent(patchMatch[1]);
+        const first = connections.get(name);
+        if (!first) return sendJson(res, 404, { ok: false, error: 'connection_not_found' });
+        const body = await readBody(req) as Record<string, unknown>;
+        const target = pairingTarget(body.target);
+        if (!target) return sendJson(res, 400, { ok: false, error: 'invalid_target' });
+        if (typeof body.expectedRevision !== 'string' || !body.expectedRevision) return sendJson(res, 400, { ok: false, error: 'expected_revision_required' });
+        const result = await inBotTurn(first.cfg.botName, async (): Promise<[number, Record<string, unknown>]> => {
+          const conn = connections.get(name);
+          if (!conn) return [404, { ok: false, error: 'connection_not_found' }];
+          if (body.expectedRevision !== revisionOf(conn.cfg))
+            return [409, { ok: false, error: 'binding_changed', connection: await describeConnection(conn) }];
+          const next: ConnectionFile = { ...conn.cfg, peerCid: target.peerCid, peerName: target.peerName,
+            target: { kind: target.kind, id: target.id }, ...nextBinding(conn.cfg) };
+          try { writeMeta(conn.dir, next); }
+          catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}` }]; }
+          conn.cfg = next;
+          return [200, { ok: true, connection: await describeConnection(conn) }];
+        });
+        return sendJson(res, result[0], result[1]);
+      }
+
       const delMatch = url.pathname.match(/^\/connections\/(.+)$/);
       if (req.method === 'DELETE' && delMatch) {
         const name = decodeURIComponent(delMatch[1]);
-        const result = await removeConnection(name);
+        // The App names the binding revision it saw (`?expectedRevision=`), so a disconnect never removes a chat
+        // that was handed to someone else meanwhile; it takes the bot's turn like confirmation and replacement.
+        // The CLI may omit it.
+        const expectedRevision = url.searchParams.get('expectedRevision') ?? undefined;
+        if (expectedRevision === '') return sendJson(res, 400, { ok: false, error: 'invalid_expected_revision' });
+        const first = connections.get(name);
+        type Removal = Awaited<ReturnType<typeof removeConnection>> | { changed: Record<string, unknown> };
+        const result: Removal = first
+          ? await inBotTurn(first.cfg.botName, async (): Promise<Removal> => {
+            const conn = connections.get(name);
+            if (conn && expectedRevision !== undefined && expectedRevision !== revisionOf(conn.cfg))
+              return { changed: await describeConnection(conn) };
+            return await removeConnection(name);
+          })
+          : await removeConnection(name);
+        if ('changed' in result) return sendJson(res, 409, { ok: false, error: 'binding_changed', connection: result.changed });
         if (!result.found) return sendJson(res, 404, { ok: false, error: result.error });
         if (result.error) {
           return sendJson(res, 409, {
@@ -1338,6 +1623,48 @@ function startControlServer(): void {
           });
         }
         return sendJson(res, 200, { ok: true, removed: name, identityRemoved: true, identityLeftBehind: false });
+      }
+
+      // ----- pairings (one-time chat connection; only confirm binds) -----
+      if (req.method === 'POST' && url.pathname === '/pairings') {
+        const body = (await readBody(req)) as Record<string, unknown>;
+        const bot = bots.get(String(body.botName ?? ''));
+        if (!bot) return sendJson(res, 404, { ok: false, error: 'bot_not_found' });
+        const target = pairingTarget(body.target);
+        if (!target) return sendJson(res, 400, { ok: false, error: 'invalid_target' });
+        const row = pairings.create(bot.name, target);
+        return sendJson(res, 201, { ok: true, ...describePairing(row), ...pairingInstructions(row.code, bot.username) });
+      }
+      if (req.method === 'POST' && url.pathname === '/pairings/manual') {
+        const body = (await readBody(req)) as Record<string, unknown>;
+        const bot = bots.get(String(body.botName ?? ''));
+        if (!bot) return sendJson(res, 404, { ok: false, error: 'bot_not_found' });
+        const target = pairingTarget(body.target);
+        if (!target) return sendJson(res, 400, { ok: false, error: 'invalid_target' });
+        const parsed = parseIdJson(String(body.idJson ?? ''));
+        if (!parsed) return sendJson(res, 400, { ok: false, error: 'invalid_id_json' });
+        if (bot.username && parsed.bot.username.toLowerCase() !== bot.username.toLowerCase())
+          return sendJson(res, 400, { ok: false, error: 'other_bot' });
+        // The bot must actually be in that chat; this still authenticates no one.
+        let chat: { type: string; title: string };
+        try { chat = await bot.tg.getChat(parsed.chat.id); }
+        catch { return sendJson(res, 400, { ok: false, error: 'chat_unreachable' }); }
+        const row = pairings.observeManual(pairings.create(bot.name, target), {
+          chatId: parsed.chat.id, threadId: parsed.topic?.id ?? '', chatType: chat.type, chatTitle: chat.title,
+          sender: parsed.sender ?? { id: '', label: '' },
+        });
+        return sendJson(res, 201, { ok: true, ...describePairing(row) });
+      }
+      const pairingMatch = url.pathname.match(/^\/pairings\/([A-Za-z0-9]{16})(\/confirm|\/cancel)?$/);
+      if (pairingMatch) {
+        const row = pairings.get(pairingMatch[1]);
+        if (!row) return sendJson(res, 404, { ok: false, error: 'pairing_not_found' });
+        if (req.method === 'GET' && !pairingMatch[2]) return sendJson(res, 200, { ok: true, ...describePairing(row) });
+        if (req.method === 'POST' && pairingMatch[2] === '/cancel') return cancelPairing(res, row.code);
+        if (req.method === 'POST' && pairingMatch[2] === '/confirm') {
+          const body = (await readBody(req)) as Record<string, unknown>;
+          return confirmPairing(res, row.code, body);
+        }
       }
 
       sendJson(res, 404, { ok: false, error: 'not found' });
