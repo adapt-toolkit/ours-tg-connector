@@ -135,9 +135,10 @@ It goes through Fleet to the loopback control API:
    is the only call that creates the route. It carries `expectedRoute` and
    `expectedRevision`: the route the chat goes to now and its binding revision,
    as the person saw them (`replaces.route`, `replaces.revision`), or `null`
-   for a chat with no route. The revision moves on every change of who handles
-   the chat, so a route that kept its name but now goes elsewhere is a
-   different binding. If the chat's binding differs by then, nothing changes and
+   for a chat with no route. The revision is an opaque token: it moves on every
+   change of who handles the chat, and a route created again for the same chat
+   (after a disconnect) starts a new incarnation, so a route that kept its name
+   but now goes elsewhere, or was recreated, is a different binding. If the chat's binding differs by then, nothing changes and
    the answer is `binding_changed` with the fresh state. Replacing also needs
    `{"replace": true}`. A replacement changes the existing route in place (its
    handler and who connected it), so the route keeps its name and Ours identity.
@@ -149,7 +150,7 @@ start. Its bio says that messages come from the chat's participants, who are
 not Ours Owners. `GET /bots` lists each bot's chats and who handles them; it
 never includes the token; each route carries its binding `revision`.
 `PATCH /connections/<route> {target, expectedRevision}` changes the handler and
-`DELETE /connections/<route>?expectedRevision=<n>` disconnects the chat. Both
+`DELETE /connections/<route>?expectedRevision=<token>` disconnects the chat. Both
 take the bot's turn (serialized with confirmations, cancellations and token
 changes) and answer `binding_changed` with the route's fresh state when its
 revision moved since the person saw it. The CLI may omit the revision on

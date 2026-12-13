@@ -149,10 +149,23 @@ interface ConnectionFile {
   // Incremented on every change of who handles the chat (peer, target, who connected it); absent means 0. A
   // confirmation or connection change names the revision it saw and is refused when the binding moved since.
   bindingRevision?: number;
+  // Minted once when the route is created. A chat that is disconnected and connected again gets a route with the
+  // same name but a new incarnation, so a revision seen for the earlier route never matches the new one.
+  bindingIncarnation?: string;
 }
 
-/** The binding revision a person saw; any change of the chat's handler moves it. */
-const revisionOf = (cfg: ConnectionFile): number => cfg.bindingRevision ?? 0;
+const counterOf = (cfg: ConnectionFile): number => cfg.bindingRevision ?? 0;
+/** The incarnation of a route made before incarnations existed: stable for that route, never equal to a minted one. */
+const incarnationOf = (cfg: ConnectionFile): string =>
+  cfg.bindingIncarnation ?? 'legacy-' + createHash('sha256').update(`${cfg.name}\0${cfg.createdAt}`).digest('hex').slice(0, 16);
+/**
+ * The binding revision a person saw, as an opaque token: the route's incarnation and its change counter. Any change
+ * of the chat's handler moves the counter; deleting and recreating the route changes the incarnation.
+ */
+const revisionOf = (cfg: ConnectionFile): string => `${incarnationOf(cfg)}.${counterOf(cfg)}`;
+/** The next binding of the same route: same incarnation, counter moved. */
+const nextBinding = (cfg: ConnectionFile): Pick<ConnectionFile, 'bindingRevision' | 'bindingIncarnation'> =>
+  ({ bindingIncarnation: incarnationOf(cfg), bindingRevision: counterOf(cfg) + 1 });
 
 // A registered bot. {name, token, username, createdAt} are persisted in
 // bots.json; the rest is runtime. One bot == one poll loop, fanned out to its
@@ -214,7 +227,7 @@ function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bo
       // nothing may act on, or write back, the binding it replaced.
       current: () => peerAddress(conn.cfg),
       listContacts: async () => (await client.listContacts()).contacts,
-      persist: (peer) => { staged = { ...conn.cfg, ...peer, bindingRevision: revisionOf(conn.cfg) + 1 }; writeMeta(dir, staged); },
+      persist: (peer) => { staged = { ...conn.cfg, ...peer, ...nextBinding(conn.cfg) }; writeMeta(dir, staged); },
       commit: () => { if (staged) conn.cfg = staged; staged = undefined; },
       log: (m) => log(`[${cfg.name}] ${m}`),
     }),
@@ -1076,6 +1089,8 @@ async function createConnection(args: {
       // Minted once, here, and persisted. See ConnectionFile.leaseToken.
       leaseToken: randomBytes(24).toString('hex'),
       createdAt: new Date().toISOString(),
+      bindingIncarnation: randomBytes(12).toString('hex'),
+      bindingRevision: 0,
     };
     const client = await clientFor(cfg);
     conn = makeConnection(client, dir, cfg, bot);
@@ -1424,7 +1439,7 @@ async function confirmPairing(res: ServerResponse, code: string, body: Record<st
     let name: string;
     if (existing) {
       const next: ConnectionFile = { ...existing.cfg, peerCid: row.target.peerCid, peerName: row.target.peerName, target,
-        chatType, chatTitle, connectedBy: { ...sender, verified }, bindingRevision: revisionOf(existing.cfg) + 1 };
+        chatType, chatTitle, connectedBy: { ...sender, verified }, ...nextBinding(existing.cfg) };
       try { writeMeta(existing.dir, next); }
       catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}`, ...describePairing(row) }]; }
       existing.cfg = next;
@@ -1562,14 +1577,14 @@ function startControlServer(): void {
         const body = await readBody(req) as Record<string, unknown>;
         const target = pairingTarget(body.target);
         if (!target) return sendJson(res, 400, { ok: false, error: 'invalid_target' });
-        if (typeof body.expectedRevision !== 'number') return sendJson(res, 400, { ok: false, error: 'expected_revision_required' });
+        if (typeof body.expectedRevision !== 'string' || !body.expectedRevision) return sendJson(res, 400, { ok: false, error: 'expected_revision_required' });
         const result = await inBotTurn(first.cfg.botName, async (): Promise<[number, Record<string, unknown>]> => {
           const conn = connections.get(name);
           if (!conn) return [404, { ok: false, error: 'connection_not_found' }];
           if (body.expectedRevision !== revisionOf(conn.cfg))
             return [409, { ok: false, error: 'binding_changed', connection: await describeConnection(conn) }];
           const next: ConnectionFile = { ...conn.cfg, peerCid: target.peerCid, peerName: target.peerName,
-            target: { kind: target.kind, id: target.id }, bindingRevision: revisionOf(conn.cfg) + 1 };
+            target: { kind: target.kind, id: target.id }, ...nextBinding(conn.cfg) };
           try { writeMeta(conn.dir, next); }
           catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}` }]; }
           conn.cfg = next;
@@ -1584,10 +1599,8 @@ function startControlServer(): void {
         // The App names the binding revision it saw (`?expectedRevision=`), so a disconnect never removes a chat
         // that was handed to someone else meanwhile; it takes the bot's turn like confirmation and replacement.
         // The CLI may omit it.
-        const raw = url.searchParams.get('expectedRevision');
-        const expectedRevision = raw === null ? undefined : Number(raw);
-        if (expectedRevision !== undefined && !Number.isInteger(expectedRevision))
-          return sendJson(res, 400, { ok: false, error: 'invalid_expected_revision' });
+        const expectedRevision = url.searchParams.get('expectedRevision') ?? undefined;
+        if (expectedRevision === '') return sendJson(res, 400, { ok: false, error: 'invalid_expected_revision' });
         const first = connections.get(name);
         type Removal = Awaited<ReturnType<typeof removeConnection>> | { changed: Record<string, unknown> };
         const result: Removal = first
