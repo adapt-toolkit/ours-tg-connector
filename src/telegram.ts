@@ -461,6 +461,16 @@ export class TelegramClient {
     return { id: body.result.id, username: body.result.username };
   }
 
+  // The bot's view of a chat (it must be a member): its type and title. Proves the bot can reach the chat, nothing
+  // about who sent its id.
+  async getChat(chatId: number | string): Promise<{ id: string; type: string; title: string }> {
+    const resp = await this.tgFetch(this.url('getChat') + `?chat_id=${encodeURIComponent(String(chatId))}`);
+    const body = (await resp.json()) as { ok: boolean; result?: { id: number; type: string; title?: string; first_name?: string; last_name?: string }; description?: string };
+    if (!body.ok || !body.result) throw new Error(`getChat failed: ${body.description ?? `HTTP ${resp.status}`}`);
+    const r = body.result;
+    return { id: String(r.id), type: r.type, title: r.title ?? [r.first_name, r.last_name].filter(Boolean).join(' ') };
+  }
+
   // Deliver text to a chat, optionally into a specific forum topic. Passing a
   // threadId routes the reply back into the same topic it came from; omitting it
   // posts to the chat's General/main thread. Returns every posted message id so

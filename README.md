@@ -119,6 +119,34 @@ In a **privacy-mode** group only the `/id@<bot_username>` form is delivered (see
 note above); in DMs and privacy-off groups bare `/id` works too. In a group with
 several bots, only the one named in `/id@<bot_username>` answers.
 
+### Connecting a chat from Ours (pairing)
+
+Ours App connects a chat to an agent or a native session without pasting ids.
+It goes through Fleet to the loopback control API:
+
+1. **Start.** `POST /pairings {botName, target}` returns a one-time code (16
+   characters, single use, valid for ten minutes), a `t.me/<bot>?start=<code>`
+   deep link and the group command `/connect@<bot> <code>`.
+2. **Send.** Sending the code in Telegram only **records what the bot saw**: the
+   chat, the topic and the sender. It never creates a route or forwards
+   anything, and the sender gets no authority. A chat that sends several wrong
+   codes is ignored for a while.
+3. **Confirm.** The App shows what was observed. `POST /pairings/<code>/confirm`
+   is the only call that creates the route. Replacing an existing route for
+   that chat needs `{"replace": true}`.
+
+The route delivers to the target's Ours identity on the same daemon from the
+start. Its bio says that messages come from the chat's participants, who are
+not Ours Owners. `GET /bots` lists each bot's chats and who handles them; it
+never includes the token. `PATCH /connections/<route> {target}` changes the
+handler.
+
+`/id_json` (or `/id_json@<bot_username>`) answers with versioned identifiers:
+`{"v":1,"bot":…,"chat":…,"topic":…,"sender":…}`. This is a manual fallback.
+`POST /pairings/manual` accepts a pasted result only if the bot can reach that
+chat, and records it as **unverified**. It still needs the same confirmation.
+Pasted output authenticates no one.
+
 ### Message envelope
 
 Each inbound Telegram message is forwarded to the agent as a single **JSON
