@@ -267,7 +267,7 @@ async function cmdListBots(): Promise<void> {
   }
   const res = await fetch(`${BASE}/bots`);
   const body = (await res.json()) as {
-    bots?: Array<{ name: string; username: string | null; tokenMasked: string; routeCount: number; routes: string[]; polling: boolean; createdAt: string }>;
+    bots?: Array<{ name: string; username: string | null; routeCount: number; routes: string[]; polling: boolean; createdAt: string }>;
   };
   const list = body.bots ?? [];
   if (list.length === 0) {
@@ -277,7 +277,6 @@ async function cmdListBots(): Promise<void> {
   out(`Bots (${list.length}):`);
   for (const b of list) {
     out(`• ${b.name}${b.username ? ` (@${b.username})` : ''}`);
-    out(`    token:  ${b.tokenMasked}`);
     out(`    routes: ${b.routeCount}${b.routes.length ? ` — ${b.routes.join(', ')}` : ''}${b.polling ? '' : ' (idle, not polling)'}`);
   }
 }
