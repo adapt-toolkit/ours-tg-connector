@@ -904,10 +904,23 @@ export function parseWidgetQuery(updateId: number, q: RawWidgetQuery): TelegramW
   };
 }
 
-function chunkText(text: string, size: number): string[] {
+// A cut at UTF-16 index `i` that does not split a surrogate pair (an emoji or other astral character): moved one
+// unit back when it would fall between the pair's halves.
+function safeCut(text: string, i: number): number {
+  if (i <= 0 || i >= text.length) return i;
+  const hi = text.charCodeAt(i - 1), lo = text.charCodeAt(i);
+  return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff && i > 1 ? i - 1 : i;
+}
+
+// Plain text in pieces of at most `size` UTF-16 units, never splitting a character; the pieces join back to `text`.
+export function chunkText(text: string, size: number): string[] {
   if (text.length <= size) return [text];
   const out: string[] = [];
-  for (let i = 0; i < text.length; i += size) out.push(text.slice(i, i + size));
+  for (let i = 0; i < text.length;) {
+    const end = safeCut(text, Math.min(i + size, text.length));
+    out.push(text.slice(i, end));
+    i = end;
+  }
   return out;
 }
 
@@ -928,7 +941,7 @@ export function splitForMarkdownV2(text: string, limit = TELEGRAM_TEXT_LIMIT): s
     }
     const nl = rest.lastIndexOf('\n', fit);
     const sp = rest.lastIndexOf(' ', fit);
-    const cut = nl > fit / 2 ? nl + 1 : sp > fit / 2 ? sp + 1 : fit;
+    const cut = nl > fit / 2 ? nl + 1 : sp > fit / 2 ? sp + 1 : safeCut(rest, fit);
     out.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }
