@@ -146,7 +146,13 @@ interface ConnectionFile {
   chatTitle?: string;
   connectedBy?: { id: string; label: string; verified: boolean };
   target?: { kind: 'agent' | 'session'; id: string };
+  // Incremented on every change of who handles the chat (peer, target, who connected it); absent means 0. A
+  // confirmation or connection change names the revision it saw and is refused when the binding moved since.
+  bindingRevision?: number;
 }
+
+/** The binding revision a person saw; any change of the chat's handler moves it. */
+const revisionOf = (cfg: ConnectionFile): number => cfg.bindingRevision ?? 0;
 
 // A registered bot. {name, token, username, createdAt} are persisted in
 // bots.json; the rest is runtime. One bot == one poll loop, fanned out to its
@@ -192,6 +198,7 @@ interface Connection {
 
 function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bot: Bot): Connection {
   let conn: Connection;
+  let staged: ConnectionFile | undefined;
   conn = {
     client,
     dir,
@@ -203,14 +210,16 @@ function makeConnection(client: OursClient, dir: string, cfg: ConnectionFile, bo
     drainFiles: singleFlight(() => forwardFilesToTelegram(conn)),
     syncReceipts: singleFlight(() => syncReceiptHistory(conn)),
     bindProxy: makeProxyBinder({
-      current: () => peerAddress(cfg),
+      // Always the route's current binding: a confirmed replacement or connection change swaps `conn.cfg`, and
+      // nothing may act on, or write back, the binding it replaced.
+      current: () => peerAddress(conn.cfg),
       listContacts: async () => (await client.listContacts()).contacts,
-      persist: (peer) => writeMeta(dir, { ...cfg, ...peer }),
-      commit: (peer) => { cfg.peerCid = peer.peerCid; cfg.peerName = peer.peerName; },
+      persist: (peer) => { staged = { ...conn.cfg, ...peer, bindingRevision: revisionOf(conn.cfg) + 1 }; writeMeta(dir, staged); },
+      commit: () => { if (staged) conn.cfg = staged; staged = undefined; },
       log: (m) => log(`[${cfg.name}] ${m}`),
     }),
     widgets: {
-      route: () => ({ name: cfg.name, chatId: cfg.chatId, threadId: cfg.threadId, peer: peerAddress(cfg) }),
+      route: () => ({ name: conn.cfg.name, chatId: conn.cfg.chatId, threadId: conn.cfg.threadId, peer: peerAddress(conn.cfg) }),
       tg: bot.tg,
       store: new WidgetStore(dir, (m) => log(`[${cfg.name}] ${m}`)),
       log: (m) => log(m),
@@ -1300,7 +1309,7 @@ function describeBot(bot: Bot): Record<string, unknown> {
       route: c.cfg.name, chatKey: isCatchAll(c.cfg.chatId) ? '' : chatKey(c.cfg.chatId, c.cfg.threadId || undefined),
       chatId: c.cfg.chatId, threadId: c.cfg.threadId || null, chatType: c.cfg.chatType ?? null,
       title: c.cfg.chatTitle || c.cfg.label, peer: peerAddress(c.cfg) || null, target: c.cfg.target ?? null,
-      connectedBy: c.cfg.connectedBy ?? null, createdAt: c.cfg.createdAt,
+      connectedBy: c.cfg.connectedBy ?? null, revision: revisionOf(c.cfg), createdAt: c.cfg.createdAt,
     })),
     polling: bot.pollHandle !== null,
     // False once Telegram rejects the token (revoked or regenerated in BotFather); repaired by replacing the token.
@@ -1337,6 +1346,8 @@ async function describeConnection(conn: Connection): Promise<Record<string, unkn
     peerCid: conn.cfg.peerCid || null,
     peerName: conn.cfg.peerName || null,
     peer: peerAddress(conn.cfg) || null,
+    target: conn.cfg.target ?? null,
+    revision: revisionOf(conn.cfg),
     contacts,
     createdAt: conn.cfg.createdAt,
   };
@@ -1362,7 +1373,8 @@ function describePairing(row: Pairing): Record<string, unknown> {
     target: { kind: row.target.kind, id: row.target.id, label: row.target.label },
     observed: row.observed ? { ...row.observed, chatKey: key } : null,
     replaces: existing && existing.cfg.name !== row.route
-      ? { route: existing.cfg.name, peer: peerAddress(existing.cfg) || null, target: existing.cfg.target ?? null } : null,
+      ? { route: existing.cfg.name, revision: revisionOf(existing.cfg), peer: peerAddress(existing.cfg) || null,
+          target: existing.cfg.target ?? null } : null,
     route: row.route ?? null,
   };
 }
@@ -1385,8 +1397,10 @@ function inBotTurn<T>(botName: string, work: () => Promise<T>): Promise<T> {
  * The authenticated App's confirmation: the only step that creates, or explicitly replaces, a chat's binding.
  *
  * - Single use: re-checked inside the bot's turn; cancel takes the same turn, so only one of them consumes a pairing.
- * - Compare-and-swap: `expectedRoute` is the binding the person saw (the route the chat goes to now, or null for
- *   none). If the chat's binding is different now, nothing changes and the fresh state is returned (`binding_changed`).
+ * - Compare-and-swap: `expectedRoute` and `expectedRevision` are the binding the person saw (the route the chat goes
+ *   to now and its binding revision, or null for none). The revision moves on every change of the chat's handler,
+ *   so a route that kept its name but now goes to someone else is a different binding. If the chat's binding is
+ *   different now, nothing changes and the fresh state is returned (`binding_changed`).
  * - A replacement changes the existing route in place (its handler, and who connected it): the route keeps its name
  *   and its Ours identity, so nothing addressed to it (for example a saved Owner channel) is stranded. A failure
  *   leaves the earlier binding intact and the pairing still open.
@@ -1403,13 +1417,14 @@ async function confirmPairing(res: ServerResponse, code: string, body: Record<st
     const key = chatKey(chatId, threadId || undefined);
     const existing = bot.exact.get(key);
     const expected = typeof body.expectedRoute === 'string' ? body.expectedRoute : null;
-    if ((existing?.cfg.name ?? null) !== expected) return [409, { ok: false, error: 'binding_changed', ...describePairing(row) }];
+    if ((existing?.cfg.name ?? null) !== expected || (existing && body.expectedRevision !== revisionOf(existing.cfg)))
+      return [409, { ok: false, error: 'binding_changed', ...describePairing(row) }];
     if (existing && body.replace !== true) return [409, { ok: false, error: 'replace_required', ...describePairing(row) }];
     const target = { kind: row.target.kind, id: row.target.id };
     let name: string;
     if (existing) {
       const next: ConnectionFile = { ...existing.cfg, peerCid: row.target.peerCid, peerName: row.target.peerName, target,
-        chatType, chatTitle, connectedBy: { ...sender, verified } };
+        chatType, chatTitle, connectedBy: { ...sender, verified }, bindingRevision: revisionOf(existing.cfg) + 1 };
       try { writeMeta(existing.dir, next); }
       catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}`, ...describePairing(row) }]; }
       existing.cfg = next;
@@ -1537,23 +1552,53 @@ function startControlServer(): void {
       // commands that drove them (cp_invite, bind_proxy) are gone too.
 
       // The authenticated App changes which agent or session handles a chat: an explicit replacement of the route's
-      // peer (the automatic binder never changes a configured peer; this does, on request).
+      // peer (the automatic binder never changes a configured peer; this does, on request). It takes the bot's turn,
+      // like confirmation, and is a compare-and-swap on the binding revision the person saw (`expectedRevision`).
       const patchMatch = url.pathname.match(/^\/connections\/(.+)$/);
       if (req.method === 'PATCH' && patchMatch) {
-        const conn = connections.get(decodeURIComponent(patchMatch[1]));
-        if (!conn) return sendJson(res, 404, { ok: false, error: 'connection_not_found' });
-        const target = pairingTarget((await readBody(req) as Record<string, unknown>).target);
+        const name = decodeURIComponent(patchMatch[1]);
+        const first = connections.get(name);
+        if (!first) return sendJson(res, 404, { ok: false, error: 'connection_not_found' });
+        const body = await readBody(req) as Record<string, unknown>;
+        const target = pairingTarget(body.target);
         if (!target) return sendJson(res, 400, { ok: false, error: 'invalid_target' });
-        const next: ConnectionFile = { ...conn.cfg, peerCid: target.peerCid, peerName: target.peerName, target: { kind: target.kind, id: target.id } };
-        writeMeta(conn.dir, next);
-        conn.cfg = next;
-        return sendJson(res, 200, { ok: true, connection: await describeConnection(conn) });
+        if (typeof body.expectedRevision !== 'number') return sendJson(res, 400, { ok: false, error: 'expected_revision_required' });
+        const result = await inBotTurn(first.cfg.botName, async (): Promise<[number, Record<string, unknown>]> => {
+          const conn = connections.get(name);
+          if (!conn) return [404, { ok: false, error: 'connection_not_found' }];
+          if (body.expectedRevision !== revisionOf(conn.cfg))
+            return [409, { ok: false, error: 'binding_changed', connection: await describeConnection(conn) }];
+          const next: ConnectionFile = { ...conn.cfg, peerCid: target.peerCid, peerName: target.peerName,
+            target: { kind: target.kind, id: target.id }, bindingRevision: revisionOf(conn.cfg) + 1 };
+          try { writeMeta(conn.dir, next); }
+          catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}` }]; }
+          conn.cfg = next;
+          return [200, { ok: true, connection: await describeConnection(conn) }];
+        });
+        return sendJson(res, result[0], result[1]);
       }
 
       const delMatch = url.pathname.match(/^\/connections\/(.+)$/);
       if (req.method === 'DELETE' && delMatch) {
         const name = decodeURIComponent(delMatch[1]);
-        const result = await removeConnection(name);
+        // The App names the binding revision it saw (`?expectedRevision=`), so a disconnect never removes a chat
+        // that was handed to someone else meanwhile; it takes the bot's turn like confirmation and replacement.
+        // The CLI may omit it.
+        const raw = url.searchParams.get('expectedRevision');
+        const expectedRevision = raw === null ? undefined : Number(raw);
+        if (expectedRevision !== undefined && !Number.isInteger(expectedRevision))
+          return sendJson(res, 400, { ok: false, error: 'invalid_expected_revision' });
+        const first = connections.get(name);
+        type Removal = Awaited<ReturnType<typeof removeConnection>> | { changed: Record<string, unknown> };
+        const result: Removal = first
+          ? await inBotTurn(first.cfg.botName, async (): Promise<Removal> => {
+            const conn = connections.get(name);
+            if (conn && expectedRevision !== undefined && expectedRevision !== revisionOf(conn.cfg))
+              return { changed: await describeConnection(conn) };
+            return await removeConnection(name);
+          })
+          : await removeConnection(name);
+        if ('changed' in result) return sendJson(res, 409, { ok: false, error: 'binding_changed', connection: result.changed });
         if (!result.found) return sendJson(res, 404, { ok: false, error: result.error });
         if (result.error) {
           return sendJson(res, 409, {
