@@ -94,6 +94,7 @@ export function parseIdJson(text: string): IdJson | undefined {
 /** Pairings and per-chat failed attempts, persisted privately in the connector's state directory. */
 export class PairingStore {
   private pairings = new Map<string, Pairing>();
+  private confirming = new Set<Pairing>();
   private failures = new Map<string, number[]>();
   constructor(private readonly path: string, private readonly now: () => number = Date.now) {
     try {
@@ -114,6 +115,7 @@ export class PairingStore {
     const now = this.now();
     let changed = false;
     for (const row of this.pairings.values()) {
+      if (this.confirming.has(row)) continue;
       if ((row.state === 'pending' || row.state === 'observed') && now >= row.expiresAt) { row.state = 'expired'; changed = true; }
       if (row.state !== 'pending' && row.state !== 'observed' && now - row.expiresAt > 24 * 3600_000) { this.pairings.delete(row.code); changed = true; }
     }
@@ -166,11 +168,24 @@ export class PairingStore {
     return row;
   }
 
+  /** Check expiry before the route write. Polling while the write runs cannot expire its result. */
+  async confirm(row: Pairing, bind: () => Promise<string>): Promise<Pairing> {
+    if (this.get(row.code) !== row || row.state !== 'observed' || this.confirming.has(row))
+      throw new Error('pairing is no longer available');
+    this.confirming.add(row);
+    try {
+      const route = await bind();
+      return this.finish(row.code, 'connected', route);
+    } finally {
+      this.confirming.delete(row);
+    }
+  }
+
   finish(code: string, state: 'connected' | 'cancelled', route?: string): Pairing {
     const row = this.get(code);
     if (!row) throw new Error('no such pairing');
     if (state === 'connected' && row.state !== 'observed') throw new Error(`pairing is ${row.state}`);
-    if (state === 'cancelled' && row.state !== 'pending' && row.state !== 'observed') throw new Error(`pairing is ${row.state}`);
+    if (state === 'cancelled' && (this.confirming.has(row) || (row.state !== 'pending' && row.state !== 'observed'))) throw new Error(`pairing is ${row.state}`);
     row.state = state;
     if (route) row.route = route;
     this.save();
