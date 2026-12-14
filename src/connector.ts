@@ -1436,18 +1436,18 @@ async function confirmPairing(res: ServerResponse, code: string, body: Record<st
       return [409, { ok: false, error: 'binding_changed', ...describePairing(row) }];
     if (existing && body.replace !== true) return [409, { ok: false, error: 'replace_required', ...describePairing(row) }];
     const target = { kind: row.target.kind, id: row.target.id };
-    let name: string;
-    if (existing) {
-      const next: ConnectionFile = { ...existing.cfg, peerCid: row.target.peerCid, peerName: row.target.peerName, target,
-        chatType, chatTitle, connectedBy: { ...sender, verified }, ...nextBinding(existing.cfg) };
-      try { writeMeta(existing.dir, next); }
-      catch (err) { return [500, { ok: false, error: `could not update the chat's binding: ${String(err)}`, ...describePairing(row) }]; }
-      existing.cfg = next;
-      name = existing.cfg.name;
-    } else {
-      name = 'tg-' + createHash('sha256').update(`${bot.name}:${key}`).digest('hex').slice(0, 16);
-      const where = chatType === 'private' ? 'a private Telegram chat' : `the Telegram ${chatType || 'group'} "${chatTitle}"${threadId ? ` (topic ${threadId})` : ''}`;
-      try {
+    let done: Pairing;
+    try {
+      done = await pairings.confirm(row, async () => {
+        if (existing) {
+          const next: ConnectionFile = { ...existing.cfg, peerCid: row.target.peerCid, peerName: row.target.peerName, target,
+            chatType, chatTitle, connectedBy: { ...sender, verified }, ...nextBinding(existing.cfg) };
+          writeMeta(existing.dir, next);
+          existing.cfg = next;
+          return existing.cfg.name;
+        }
+        const name = 'tg-' + createHash('sha256').update(`${bot.name}:${key}`).digest('hex').slice(0, 16);
+        const where = chatType === 'private' ? 'a private Telegram chat' : `the Telegram ${chatType || 'group'} "${chatTitle}"${threadId ? ` (topic ${threadId})` : ''}`;
         await createConnection({
           name, botName: bot.name, chatId, threadId, label: chatTitle || name, payloadMode: 'envelope',
           bio: `Messages from ${where} via @${bot.username || bot.name}. They come from that chat's participants, `
@@ -1455,11 +1455,11 @@ async function confirmPairing(res: ServerResponse, code: string, body: Record<st
           peer: { peerCid: row.target.peerCid, peerName: row.target.peerName },
           extra: { chatType, chatTitle, connectedBy: { ...sender, verified }, target },
         });
-      } catch (err) {
-        return [500, { ok: false, error: String(err), ...describePairing(row) }];
-      }
+        return name;
+      });
+    } catch (err) {
+      return [500, { ok: false, error: String(err), ...describePairing(row) }];
     }
-    const done = pairings.finish(row.code, 'connected', name);
     try { await bot.tg.sendMessage(chatId, `Connected to ${row.target.label} in Ours.`, threadId ? Number(threadId) : undefined); }
     catch (err) { log(`[bot ${botLabel(bot)}] failed to confirm the connection in chat ${chatId}:`, String(err)); }
     return [200, { ok: true, ...describePairing(done) }];

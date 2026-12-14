@@ -61,6 +61,25 @@ try {
   assert.throws(() => store.finish(pending.code, 'cancelled'));
   assert.equal(store.finish(row.code, 'connected', 'tg-route').route, 'tg-route');
 
+  // The host may finish creating the connection after the deadline, even as the app polls.
+  const slow = store.observeManual(store.create('ours', target), chat);
+  const completed = await store.confirm(slow, async () => {
+    now += PAIRING_TTL_MS;
+    assert.equal(store.get(slow.code).state, 'observed');
+    assert.throws(() => store.finish(slow.code, 'cancelled'));
+    await assert.rejects(store.confirm(slow, async () => 'duplicate'));
+    return 'slow-route';
+  });
+  assert.equal(completed.state, 'connected');
+  assert.equal(PairingStore.at(dir, clock).get(slow.code).route, 'slow-route');
+  const failed = store.observeManual(store.create('ours', target), chat);
+  await assert.rejects(store.confirm(failed, async () => {
+    now += PAIRING_TTL_MS;
+    throw Error('write failed');
+  }), /write failed/);
+  assert.equal(store.get(failed.code).state, 'expired');
+  await assert.rejects(store.confirm(failed, async () => 'too-late'));
+
   // Expiry.
   const late = store.create('ours', target);
   now += PAIRING_TTL_MS;
