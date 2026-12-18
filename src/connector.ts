@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sendStatus } from './status.js';
 import { applyProvision } from './provision.js';
 //
 // ours.network Telegram connector — daemon.
@@ -1484,6 +1485,17 @@ function startControlServer(): void {
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         return sendJson(res, 200, { ok: true, stateDir: STATE_DIR, connections: connections.size, bots: bots.size });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/statuses') {
+        const body = await readBody(req) as Record<string, unknown>;
+        const conn = connections.get(String(body?.route ?? ''));
+        const error = await sendStatus(body, conn && {
+          ...conn.cfg, revision: revisionOf(conn.cfg),
+          send: text => conn.bot.tg.sendMessage(conn.cfg.chatId, text, conn.cfg.threadId || undefined),
+        });
+        if (error) return sendJson(res, error === 'telegram_delivery_failed' ? 502 : 409, { ok: false, error });
+        return sendJson(res, 200, { ok: true });
       }
 
       if (req.method === 'GET' && url.pathname === '/connections') {
