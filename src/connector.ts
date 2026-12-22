@@ -1494,7 +1494,7 @@ function startControlServer(): void {
           ...conn.cfg, revision: revisionOf(conn.cfg),
           send: text => conn.bot.tg.sendMessage(conn.cfg.chatId, text, conn.cfg.threadId || undefined),
         });
-        if (error) return sendJson(res, error === 'telegram_delivery_failed' ? 502 : 409, { ok: false, error });
+        if (error) return sendJson(res, error === 'telegram_delivery_failed' || error === 'telegram_delivery_unknown' ? 502 : 409, { ok: false, error });
         return sendJson(res, 200, { ok: true });
       }
 
