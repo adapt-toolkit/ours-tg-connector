@@ -160,6 +160,7 @@ export interface ForwardOrigin {
 
 export interface TelegramMessage {
   update_id: number;
+  edited?: boolean;
   message_id: number; // per-chat Telegram message id (0 when absent — rare service messages)
   chat_id: number;
   chat_type?: string; // 'private' | 'group' | 'supergroup' | 'channel' — reported by the /id probe
@@ -245,6 +246,7 @@ interface RawMessage {
 interface RawUpdate {
   update_id: number;
   message?: RawMessage;
+  edited_message?: RawMessage;
   widget_query?: RawWidgetQuery;
 }
 
@@ -766,7 +768,7 @@ export class TelegramClient {
           body: JSON.stringify({
             offset: confirm,
             timeout: this.pollTimeoutSec,
-            allowed_updates: onWidgetQuery ? ['message', 'widget_query'] : ['message'],
+            allowed_updates: onWidgetQuery ? ['message', 'edited_message', 'widget_query'] : ['message', 'edited_message'],
           }),
           signal: this.aborter.signal,
         }, false);
@@ -809,7 +811,7 @@ export class TelegramClient {
             queries.add(run);
             continue;
           }
-          const m = u.message;
+          const m = u.message ?? u.edited_message;
           if (!m) continue;
           const attachment = pickAttachment(m);
           // Forward a message with text, a caption, OR media — drop only the
@@ -817,6 +819,7 @@ export class TelegramClient {
           if (typeof m.text !== 'string' && typeof m.caption !== 'string' && !attachment) continue;
           const message: TelegramMessage = {
             update_id: u.update_id,
+            ...(u.edited_message && !u.message ? { edited: true } : {}),
             message_id: m.message_id ?? 0,
             chat_id: m.chat.id,
             chat_type: m.chat.type,

@@ -37,7 +37,10 @@ export const RETENTION_DAYS = 30;
 // the room it would have had on its own.
 export const MAX_ROWS = 4000;
 
+import {validEvidence,type Evidence} from './assistant-source';
+
 export interface MessageRow {
+  evidence?: Evidence;
   chatId: string; // string, so a large/negative Telegram id never loses precision
   messageId: number;
   contactCid: string; // retained name@principal CID of the peer at send time
@@ -99,6 +102,7 @@ function validRow(v: unknown): MessageRow | null {
     chatId: r.chatId,
     messageId: r.messageId,
     contactCid: typeof r.contactCid === 'string' ? r.contactCid : '',
+    ...(r.direction==='inbound'&&validEvidence(r.evidence)?{evidence:r.evidence}:{}),
     direction: dir,
     receiptState: state,
     createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date(0).toISOString(),

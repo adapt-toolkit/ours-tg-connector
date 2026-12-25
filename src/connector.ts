@@ -92,6 +92,7 @@ import type { FileSendFailure, PayloadMode, ResolvedAttachment, TranscriptionRes
 import { transcribe } from './stt';
 import { watchWithRetry } from './watch';
 import { chatKey, isCatchAll, resolveRoute, deliveryTarget, isIdCommand, formatChatIdReply, DEFAULT_DENIED } from './routing';
+import {sourceEvidence,verifiedSource} from './assistant-source';
 import { MessageMap } from './msgmap';
 import {
   emojiFor,
@@ -662,8 +663,10 @@ function watchRoute(conn: Connection): void {
 }
 
 // invite yet, there is no contact and the message is dropped with a log line.
+const sourceBinding = (cfg: ConnectionFile) => ({...cfg,revision:revisionOf(cfg),peer:peerAddress(cfg)});
 async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void> {
   const { client, cfg } = conn;
+  const evidence = sourceEvidence(sourceBinding(cfg),m);
   const resolved = m.attachment ? await resolveAttachment(conn, m.attachment) : undefined;
 
   // Speech-to-text for voice (and any other configured kinds). Only when
@@ -766,6 +769,7 @@ async function forwardToNode(conn: Connection, m: TelegramMessage): Promise<void
       const wireId = sent.kind === 'refused' ? undefined : sent.wireId;
       if (wireId && m.message_id > 0) {
         conn.map.record(wireId, {
+          ...(evidence && evidence.revision===revisionOf(cfg) && target===peerAddress(cfg) ? {evidence}:{}),
           chatId: String(m.chat_id), messageId: m.message_id, contactCid: target, direction: 'inbound',
         });
       }
@@ -953,6 +957,21 @@ async function handleConnectorCommand(bot: Bot, conn: Connection | null, m: Tele
 // groups it does not serve); the classic single-route deny is preserved only when
 // the bot serves exactly one chat and that route configured a denial message.
 async function onBotMessage(bot: Bot, m: TelegramMessage): Promise<void> {
+  // Never run commands or pairings from an edit. Only carry text corrections for a
+  // previously delivered private message on the exact same pairing.
+  if(m.edited){
+    const conn=resolveRoute(bot.exact,bot.catchAll,m.chat_id,m.thread_id);
+    if(!conn||m.attachment||!m.text.trim()||m.text.trimStart().startsWith('/'))return;
+    const binding=sourceBinding(conn.cfg);
+    if(!sourceEvidence(binding,m))return;
+    const rows=conn.map.entries('inbound').filter(([,row])=>row.chatId===binding.chatId&&row.messageId===m.message_id)
+      .map(([wire])=>verifiedSource(binding,conn.map,wire)).filter(row=>!!row);
+    if(!rows.some(row=>!row.edited)||rows.some(row=>row.updateId>=m.update_id))return;
+    const work=forwardToNode(conn,m);
+    conn.inbound=work;
+    try{await work}finally{if(conn.inbound===work)conn.inbound=null}
+    return;
+  }
   // Out-of-band /id probe: answer immediately with the chat's identifiers and
   // STOP — it is handled before route resolution so it works in any chat the bot
   // sees, including ones with no route yet (the point is discovering the chat id).
@@ -1485,6 +1504,13 @@ function startControlServer(): void {
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         return sendJson(res, 200, { ok: true, stateDir: STATE_DIR, connections: connections.size, bots: bots.size });
+      }
+
+      if(req.method==='POST'&&url.pathname==='/inbound-source'){
+        const body=await readBody(req) as Record<string,unknown>;
+        const conn=connections.get(String(body?.route??''));
+        const source=conn&&verifiedSource(sourceBinding(conn.cfg),conn.map,String(body?.wireId??''));
+        return source?sendJson(res,200,{ok:true,source}):sendJson(res,404,{ok:false,error:'source_unavailable'});
       }
 
       if (req.method === 'POST' && url.pathname === '/statuses') {

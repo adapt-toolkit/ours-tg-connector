@@ -444,7 +444,7 @@ try {
     const queries = [];
     const both = () => { if (messages.length && queries.length) tg.stop(); };
     await tg.poll((m) => { messages.push(m); both(); }, (q) => { queries.push(q); both(); });
-    assert.deepEqual(t.of('getUpdates')[0].body.allowed_updates, ['message', 'widget_query']);
+    assert.deepEqual(t.of('getUpdates')[0].body.allowed_updates, ['message', 'edited_message', 'widget_query']);
     assert.equal(messages.length, 1);
     assert.equal(messages[0].text, 'hello');
     assert.deepEqual(queries[0], {
@@ -590,7 +590,7 @@ try {
     ] })] });
     tg = t.tg;
     await tg.poll(() => tg.stop());
-    assert.deepEqual(t.of('getUpdates')[0].body.allowed_updates, ['message']);
+    assert.deepEqual(t.of('getUpdates')[0].body.allowed_updates, ['message', 'edited_message']);
   });
 
   console.log('=== real SDK command dispatch through the ordered drain ===');
