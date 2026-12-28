@@ -1,12 +1,12 @@
-// Proxy-agent binding for a route (cfg.peerCid + cfg.peerName).
+// Proxy-agent binding for a route (cfg.peerCid + cfg.peerAgentId).
 //
 // The route's proxy agent is the one contact its identity has, recorded as its
-// address: the peer principal CID plus the peer identity name. Several identities
+// address: the peer principal CID plus the peer agent ID. Several identities
 // can share one principal CID, so the CID alone never identifies the agent. A
 // route binds it once, from the authenticated daemon contact list, never from an
 // event payload, a display name or command arguments:
 //   - a configured non-empty binding is never changed;
-//   - exactly one contact with a well-formed principal CID and name binds it;
+//   - exactly one contact with a well-formed address binds it;
 //   - zero or several contacts, a malformed address, a list error or a write error
 //     leave the route unbound (widget commands refuse; ordinary messages keep
 //     their existing fallback), and the next trigger re-evaluates.
@@ -17,16 +17,18 @@
 // Triggers: route restore (covers legacy routes created before the binding was
 // recorded, or whose contact event was missed) and every contact-added event.
 
+import { formatAddress, isAgentId } from '@ours.network/sdk/agents';
+
 export const CONTAINER_ID = /^[0-9A-F]{64}$/;
 
-/** A remote address: the peer principal CID and the peer identity name. */
-export interface PeerAddress { peerCid: string; peerName: string }
-/** The fields of a daemon contact row the binder reads: the remote identity name and its principal CID. */
-export interface ProxyContact { remote: string; principalCid: string }
+/** A remote address: the peer principal CID and the peer agent ID. */
+export interface PeerAddress { peerCid: string; peerAgentId: string }
+/** The fields of a daemon contact row the binder reads. */
+export interface ProxyContact { agentId: string; principalCid: string }
 
-/** `name@<principal CID>` for a bound peer, '' while unbound. */
+/** `<agent ID>@<principal CID>` for a bound peer, '' while unbound. */
 export function peerAddress(peer: Partial<PeerAddress> | null | undefined): string {
-  return peer && peer.peerCid && peer.peerName ? `${peer.peerName}@${peer.peerCid}` : '';
+  return peer?.peerCid && peer.peerAgentId ? formatAddress(peer.peerAgentId, peer.peerCid) : '';
 }
 
 export interface ProxyBindingDeps {
@@ -59,11 +61,11 @@ export function makeProxyBinder(deps: ProxyBindingDeps): (reason: string) => Pro
     }
     const [only] = contacts;
     if (typeof only.principalCid !== 'string' || !CONTAINER_ID.test(only.principalCid)
-      || typeof only.remote !== 'string' || !only.remote) {
+      || !isAgentId(only.agentId)) {
       deps.log(`proxy agent not bound (${reason}): the only contact has a malformed address`);
       return 'invalid';
     }
-    const peer: PeerAddress = { peerCid: only.principalCid, peerName: only.remote };
+    const peer: PeerAddress = { peerCid: only.principalCid, peerAgentId: only.agentId };
     try {
       deps.persist(peer);
     } catch (err) {

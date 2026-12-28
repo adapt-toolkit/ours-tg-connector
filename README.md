@@ -27,8 +27,9 @@ Two layers:
 - **Route** — one ours identity (actor type `application`, named after the route,
   in the daemon's default principal) pinned to one chat-key, bridged to one proxy
   agent. The route records that agent's address — its principal CID plus its
-  identity name, `peerCid` and `peerName` in `connection.json` — because several
-  identities can share one principal CID. A route **references its bot by name**, so the token
+  agent ID, `peerCid` and `peerAgentId` in `connection.json` — because several
+  agents can share one principal CID. The route also records the agent ID of its own
+  identity (`identityId`). Renaming either side changes neither. A route **references its bot by name**, so the token
   lives in exactly one place; many routes share a bot. The invite a route emits is
   byte-compatible with the ours `add_contact` tool.
 

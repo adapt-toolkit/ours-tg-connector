@@ -7,6 +7,7 @@
 //   changes nothing; a match moves the counter and keeps the incarnation.
 // - DELETE with a stale token is refused; with the current one it removes the route.
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -60,7 +61,7 @@ for (const [name, chatId, leaseToken, extra] of routes) {
   mkdirSync(dir);
   writeFileSync(join(dir, 'connection.json'), JSON.stringify({
     v: 1, name, botName: 'fixture', chatId, threadId: '', label: '', bio: '', payloadMode: 'plain', deniedMessage: '',
-    peerCid: '', peerName: '', leaseToken, createdAt: new Date(0).toISOString(), ...extra,
+    peerCid: '', peerAgentId: '', identityId: aid(name), leaseToken, createdAt: new Date(0).toISOString(), ...extra,
   }), { mode: 0o600 });
 }
 
@@ -86,7 +87,7 @@ const call = async (method, path, body) => {
   const response = await fetch(controlUrl + path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
   return { status: response.status, body: await response.json() };
 };
-const target = { kind: 'agent', id: 'Developer', peerCid: PEER, peerName: 'Developer', label: 'Developer' };
+const target = { kind: 'agent', id: 'Developer', peerCid: PEER, peerAgentId: aid('Developer'), label: 'Developer' };
 
 try {
   const deadline = Date.now() + 30_000;

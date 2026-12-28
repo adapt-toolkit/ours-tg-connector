@@ -7,6 +7,7 @@
 //   • A chat that sends too many wrong codes is ignored for a while.
 //   • /id_json is versioned and parsed strictly; a pasted result is observed as unverified.
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ import {
 const dir = mkdtempSync(join(tmpdir(), 'tg-pairing-'));
 let now = 1_000_000;
 const clock = () => now;
-const target = { kind: 'agent', id: 'Assistant', peerCid: 'A'.repeat(64), peerName: 'Assistant', label: 'Assistant' };
+const target = { kind: 'agent', id: 'Assistant', peerCid: 'A'.repeat(64), peerAgentId: aid('Assistant'), label: 'Assistant' };
 const chat = { chatId: '42', threadId: '', chatType: 'private', chatTitle: 'Vit', sender: { id: '42', label: 'Vit' } };
 
 try {

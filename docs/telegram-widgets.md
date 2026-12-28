@@ -51,8 +51,8 @@ chat id with no topic. Catch-all, group and topic routes advertise no widget
 commands, so `send_command` reports `unsupported_peer`.
 
 Only the route's connected agent can use them. That is the route's recorded
-proxy agent, recorded as its address (`peerName@peerCid`: the agent's identity
-name and principal CID), and the command's sender must be that address as
+proxy agent, recorded as its address (`peerAgentId@peerCid`: the agent ID
+and principal CID), and the command's sender must be that address as
 authenticated by ours, never a display name or an argument. Another identity of
 the same principal is a different sender.
 

@@ -2,14 +2,15 @@
 // authoritative contact list only, exactly one valid contact, durable before
 // visible, serialized, never replaces a binding.
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { makeProxyBinder, peerAddress } from '../src/proxy-binding.ts';
 
 const A = 'A'.repeat(64);
 const B = 'B'.repeat(64);
 const C = 'C'.repeat(64);
-// A contact row: the remote identity name and its principal CID. The binding is the address name@CID.
-const contact = (cid, name = cid.slice(0, 1)) => ({ name: 'Display alias', remote: name, principalCid: cid });
-const at = (cid, name = cid.slice(0, 1)) => `${name}@${cid}`;
+// A contact row: the remote agent ID and its principal CID. The binding is its address.
+const contact = (cid, name = cid.slice(0, 1)) => ({ name: 'Display alias', agentId: aid(name), principalCid: cid });
+const at = (cid, name = cid.slice(0, 1)) => `${aid(name)}@${cid}`;
 
 // A fake route: in-memory binding address plus a "disk" copy, a scripted contact list.
 function route({ peer = '', contacts = [], persistFails = 0, listGate = null } = {}) {
@@ -190,10 +191,10 @@ await check('two contacts in one peer principal are two contacts: ambiguous, nev
   assert.equal(r.state.writes, 0);
 });
 
-await check('a contact without an identity name is refused', async () => {
-  for (const name of ['', undefined, 7]) {
-    const r = route({ contacts: [{ name: 'Alias', remote: name, principalCid: A }] });
-    assert.equal(await r.bind('restore'), 'invalid', JSON.stringify(name));
+await check('a contact without a proper agent ID is refused', async () => {
+  for (const agentId of ['', undefined, 7, 'messenger']) {
+    const r = route({ contacts: [{ name: 'Alias', agentId, principalCid: A }] });
+    assert.equal(await r.bind('restore'), 'invalid', JSON.stringify(agentId));
     assert.equal(r.state.mem, '');
   }
 });

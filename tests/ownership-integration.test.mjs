@@ -108,7 +108,7 @@ const agent = await attachOursClient({
   leaseToken: 'proxy-agent-separate-lease',
 });
 // The proxy agent reaches the route by invite, so it lives in another principal.
-await agent.createPrincipal({ name: 'proxy-agent' });
+await agent.createPrincipal({ handle: 'proxy-agent' });
 await agent.createIdentity({ name: 'ProxyAgent', type: 'agent', bio: '', principal: 'proxy-agent' });
 
 let connector = startConnector();
@@ -132,9 +132,10 @@ try {
   assert.equal(persistedBeforeRestart.name, 'OwnedRoute');
   assert.match(persistedBeforeRestart.leaseToken, /^[0-9a-f]{48}$/,
     'route stores one stable application-session lease token');
+  assert.equal(created.address, `${persistedBeforeRestart.identityId}@${created.cid}`, 'the route records its agent ID');
   assert.equal('identityState' in persistedBeforeRestart, false);
   assert.equal('identityCid' in persistedBeforeRestart, false,
-    'route metadata carries only name-based ownership bookkeeping, not CID provenance');
+    'route metadata carries the agent ID, not CID provenance');
 
   const before = await observer.listIdentities();
   assert.equal(before.find((row) => row.name === 'UnrelatedGlobal')?.principalCid, unrelated.info.principalCid);
@@ -162,7 +163,7 @@ try {
   assert.equal(afterRestart.find((row) => row.name === 'OwnedRoute')?.principalCid, created.cid);
 
   const outputBeforeMessage = connector.output.length;
-  await agent.sendMessage({ contact: created.address, text: 'delivery after stable-lease restart' });
+  await agent.sendMessage({ address: created.address, text: 'delivery after stable-lease restart' });
   await waitFor('post-restart delivery to reach connector', () => {
     const freshOutput = connector.output.slice(outputBeforeMessage);
     return /\[OwnedRoute\] ordered Telegram message drain stopped/.test(freshOutput) ? true : undefined;

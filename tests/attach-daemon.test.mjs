@@ -75,7 +75,7 @@ ok(seenByOther.find((r) => r.name === 'TgRoute').session === 'other-live',
 const agent = await attachOursClient({ endpoint: URL_, stateDir: DAEMON_STATE, leaseToken: 'agent-lease-tok' });
 // Identities of one principal talk without invites, so the agent that redeems the
 // route's invite lives in another principal.
-await agent.createPrincipal({ name: 'agent' });
+await agent.createPrincipal({ handle: 'agent' });
 await agent.createIdentity({ name: 'Agent', type: 'agent', bio: '', principal: 'agent' });
 await agent.addContact({ invite: invite.blob });
 await until('the agent to see the route as a contact', async () => {

@@ -23,7 +23,7 @@ const ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789'; // no 0/O, 1/I/L, U
 export const PAIRING_CODE_RE = /^[A-Z2-9]{16}$/;
 
 /** Where a paired chat will deliver: an Ours identity on this daemon (an agent or a native session's participant). */
-export interface PairingTarget { kind: 'agent' | 'session'; id: string; peerCid: string; peerName: string; label: string }
+export interface PairingTarget { kind: 'agent' | 'session'; id: string; peerCid: string; peerAgentId: string; label: string }
 export interface ObservedChat {
   chatId: string; threadId: string; chatType: string; chatTitle: string;
   /** The Telegram user who sent the code: shown as "connected by", never an authority. */

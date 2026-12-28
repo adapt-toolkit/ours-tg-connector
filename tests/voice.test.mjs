@@ -90,7 +90,7 @@ async function main() {
   });
   await connector.createIdentity({ name: 'Connector', type: 'application', bio: '' });
   // The agent reaches the connector by invite, so it lives in another principal.
-  await agent.createPrincipal({ name: 'voice-agent' });
+  await agent.createPrincipal({ handle: 'voice-agent' });
   await agent.createIdentity({ name: 'Agent', type: 'agent', bio: '', principal: 'voice-agent' });
 
   // Become contacts (connector invites, agent redeems) — connector can then send

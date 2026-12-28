@@ -379,7 +379,7 @@ async function cmdListConnections(): Promise<void> {
   const body = (await res.json()) as {
     connections?: Array<{
       name: string;
-      cid: string;
+      address: string | null;
       botName: string;
       botUsername: string | null;
       chatId: string;
@@ -409,7 +409,7 @@ async function cmdListConnections(): Promise<void> {
       const peer = c.peer ? `proxy ${c.peer}` : 'awaiting proxy';
       const chat = c.chatId === '0' || c.chatId === '' ? 'any chat (catch-all)' : `${c.chatId}${c.threadId ? ` · topic ${c.threadId}` : ''}`;
       out(`    • ${c.name}${c.label ? ` (${c.label})` : ''}`);
-      out(`        identity: ${c.name}@${c.cid}`);
+      out(`        identity: ${c.address ?? 'unavailable'}`);
       out(`        chat:     ${chat}`);
       if (c.bio) out(`        bio:      ${c.bio}`);
       out(`        payload:  ${c.payloadMode}`);
@@ -446,7 +446,7 @@ async function cmdRemoveConnection(name: string): Promise<void> {
     }
     process.exit(1);
   }
-  out(`Removed connection "${name}", its state, and its name-listed daemon identity.`);
+  out(`Removed connection "${name}", its state, and its daemon identity.`);
 }
 
 // ----- boot-persistent service (systemd / launchd) ----------------------------
