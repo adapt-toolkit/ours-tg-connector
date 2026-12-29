@@ -23,7 +23,7 @@
 // by the widget's code and may be sent in the background without a tap, so it
 // is untrusted input and never proof that a person approved anything.
 //
-// AUTHORIZATION. Only the route's proxy agent (its address cfg.peerName@cfg.peerCid) may send or update,
+// AUTHORIZATION. Only the route's proxy agent (its address cfg.peerAgentId@cfg.peerCid) may send or update,
 // only into the route's own fixed private chat (a positive chat id, no topic),
 // and only widgets it sent itself. Telegram ids are never taken from the agent:
 // an update names the connector-issued widget_ref and the stored chat/message
@@ -43,6 +43,7 @@ import * as fs from 'node:fs';
 import { join } from 'node:path';
 
 import type { JsonValue, RegisteredCommand, CommandContext } from '@ours.network/sdk';
+import { peerAddress } from './proxy-binding';
 import type { SendWidgetParams, TelegramWidgetQuery, WidgetEditOutcome, WidgetSendOutcome } from './telegram';
 
 // Limits from https://core.telegram.org/bots/widgets#limits (checked 2026-11-10).
@@ -124,7 +125,7 @@ export interface WidgetRecord {
   ref: string;
   requestId: string;
   payloadHash: string; // sha256 of the send arguments, to spot a reused request_id
-  owner: string; // contact address `name@<principal CID>` that sent the command
+  owner: string; // contact address `<agent ID>@<principal CID>` that sent the command
   chatId: string;
   messageId: number; // 0 unless sent
   status: WidgetStatus;
@@ -298,12 +299,12 @@ export interface WidgetRouteView {
   name: string;
   chatId: string;
   threadId: string;
-  peer: string; // the bound proxy agent's address `name@<principal CID>`, '' while unbound
+  peer: string; // the bound proxy agent's address `<agent ID>@<principal CID>`, '' while unbound
 }
 
-// The SDK authenticates the sender's Principal CID and identity name.
+// The SDK authenticates the sender's principal CID; the agent ID is what that principal says.
 export function senderAddress(ctx: Readonly<CommandContext>): string {
-  return ctx.sender_cid && ctx.sender_identity ? `${ctx.sender_identity}@${ctx.sender_cid}` : '';
+  return peerAddress({ peerCid: ctx.sender_cid, peerAgentId: ctx.sender_agent_id });
 }
 
 export interface WidgetTelegram {

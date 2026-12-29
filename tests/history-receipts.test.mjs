@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 
 import { reconcileReceiptHistory } from '../src/history-receipts.ts';
 
 console.log('=== receipt catch-up follows newest-first history cursors ===');
 {
   const principal = 'A'.repeat(64);
-  const address = `Agent@${principal}`;
+  const address = `${aid('Agent')}@${principal}`;
   const calls = [];
   const client = {
     async listHistory(input) {
@@ -24,7 +25,7 @@ console.log('=== receipt catch-up follows newest-first history cursors ===');
       return {
         items: [{
           wire_id: 'different-recipient',
-          peer: { address: `agent@${principal}` },
+          peer: { address: `${aid('agent')}@${principal}` },
           direction: 'out',
           delivery_state: 'read',
         }, {

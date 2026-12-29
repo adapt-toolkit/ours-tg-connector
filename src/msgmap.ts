@@ -43,7 +43,7 @@ export interface MessageRow {
   evidence?: Evidence;
   chatId: string; // string, so a large/negative Telegram id never loses precision
   messageId: number;
-  contactCid: string; // retained name@principal CID of the peer at send time
+  contactCid: string; // address of the peer at send time
   direction: 'inbound' | 'outbound';
   receiptState: ReceiptState;
   createdAt: string; // ISO-8601

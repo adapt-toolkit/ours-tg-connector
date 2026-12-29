@@ -9,6 +9,7 @@
 // Run: node_modules/.bin/tsx tests/receipts.test.mjs
 
 import * as fs from 'node:fs';
+import { aid } from './fixtures/agents.mjs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Agent } from 'undici';
@@ -220,9 +221,9 @@ console.log('\n=== the message map: persistence across a restart ===');
   try {
     const m1 = new MessageMap(dir);
     const principal = 'A'.repeat(64);
-    const address = `Agent@${principal}`;
+    const address = `${aid('Agent')}@${principal}`;
     const notification = (senderId, identity, kind) => receiptNotification({
-      event: 'receipt_received', sender_id: senderId, sender_identity: identity, kind, wire_ids: ['wire-A'],
+      event: 'receipt_received', sender_id: senderId, sender_agent_id: identity && aid(identity), kind, wire_ids: ['wire-A'],
     });
     function apply(update) {
       return m1.applyReceipt(update.wireIds[0], update.kind, update.address);
@@ -233,10 +234,10 @@ console.log('\n=== the message map: persistence across a restart ===');
     eq(m1.get(''), undefined, 'an empty wire_id resolves to nothing');
 
     eq(notification(principal.toLowerCase(), 'Agent', 'read').address, address, 'hex CID casing preserves the principal');
-    eq(notification(principal, undefined, 'read'), null, 'a receipt without a remote name cannot select a row');
+    eq(notification(principal, undefined, 'read'), null, 'a receipt without an agent ID cannot select a row');
     eq(apply(notification(principal, 'Sibling', 'read')), null, 'a sibling on the same principal cannot advance the row');
-    eq(apply(notification(principal, 'agent', 'read')), null, 'identity names are case-sensitive');
-    eq(apply(notification('B'.repeat(64), 'Agent', 'read')), null, 'the same name on another principal cannot advance the row');
+    eq(apply(notification(principal, 'agent', 'read')), null, 'another agent ID on the principal cannot advance the row');
+    eq(apply(notification('B'.repeat(64), 'Agent', 'read')), null, 'the same agent ID on another principal cannot advance the row');
     eq(m1.get('wire-A').receiptState, 'sent', 'mismatched receipts preserve the retained state');
     eq(apply(notification(principal, 'Agent', 'delivered')).messageId, 42, 'the exact peer selects the Telegram message');
     eq(apply(notification(principal, 'Agent', 'delivered')), null, 'a duplicate delivered is a no-op');

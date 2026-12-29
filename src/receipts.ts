@@ -17,6 +17,7 @@
 // missing reaction does NOT mean the message failed to arrive, and a Telegram
 // refusal on a reaction must never touch message delivery.
 
+import { isAgentId } from '@ours.network/sdk/agents';
 import { CONTAINER_ID, peerAddress } from './proxy-binding';
 
 // ----- Telegram's allowed reaction emoji -------------------------------------
@@ -92,14 +93,14 @@ export function normalizeSettings(raw: unknown, now: string): ConnectionReceiptS
 
 // ----- monotonic receipt state ------------------------------------------------
 export function receiptNotification(event: Record<string, unknown>) {
-  const { sender_id, sender_identity, kind, wire_ids } = event;
+  const { sender_id, sender_agent_id, kind, wire_ids } = event;
   const cid = typeof sender_id === 'string' ? sender_id.toUpperCase() : '';
   if (!CONTAINER_ID.test(cid)
-    || typeof sender_identity !== 'string' || !sender_identity
+    || !isAgentId(sender_agent_id)
     || (kind !== 'delivered' && kind !== 'read')
     || !Array.isArray(wire_ids) || !wire_ids.length
     || !wire_ids.every((id): id is string => typeof id === 'string' && id.length > 0)) return null;
-  return { address: peerAddress({ peerCid: cid, peerName: sender_identity }), kind, wireIds: wire_ids } as const;
+  return { address: peerAddress({ peerCid: cid, peerAgentId: sender_agent_id }), kind, wireIds: wire_ids } as const;
 }
 
 export type ReceiptState = 'sent' | 'delivered' | 'read';

@@ -105,11 +105,11 @@ async function createRoute(run, name, chatId) {
 
 const metaPath = (route) => join(TG_STATE, route, 'connection.json');
 const readMeta = (route) => JSON.parse(readFileSync(metaPath(route), 'utf8'));
-const withoutPeer = ({ peerCid, peerName, ...rest }) => rest;
+const withoutPeer = ({ peerCid, peerAgentId, ...rest }) => rest;
 function clearBinding(route) {
   const meta = readMeta(route);
   meta.peerCid = '';
-  meta.peerName = '';
+  meta.peerAgentId = '';
   writeFileSync(metaPath(route), JSON.stringify(meta, null, 2), { mode: 0o600 });
 }
 
@@ -119,11 +119,11 @@ function clearBinding(route) {
 async function makeAgent(name) {
   const client = await attachOursClient({ endpoint: daemon.url, stateDir: DAEMON_STATE, leaseToken: `agent-${name}` });
   const principal = `agent-${name.toLowerCase()}`;
-  await client.createPrincipal({ name: principal });
+  await client.createPrincipal({ handle: principal });
   const created = await client.createIdentity({ name, type: 'agent', bio: '', principal });
-  return { name, client, cid: created.info.principalCid };
+  return { name, id: created.info.id, client, cid: created.info.principalCid };
 }
-const routeAddress = (route) => `${route.name}@${route.cid}`;
+const routeAddress = (route) => route.address;
 async function connect(agent, route) {
   await agent.client.addContact({ invite: route.invite });
   await waitFor(`${agent.name} contact with ${route.cid}`, async () => {
@@ -159,14 +159,14 @@ async function connectWith(agent, route, invite) {
 async function widgetVerdict(agent, route) {
   await waitFor(`${agent.name} sees widget commands of ${route.cid}`, async () => {
     try {
-      const defs = await agent.client.listContactCommands({ contact: routeAddress(route) });
+      const defs = await agent.client.listContactCommands({ address: routeAddress(route) });
       return defs.some((d) => d.name === 'telegram_widget_update') ? true : undefined;
     } catch {
       return undefined;
     }
   });
   const sent = await agent.client.sendCommand({
-    contact: routeAddress(route), command: 'telegram_widget_update', arguments: { widget_ref: 'w_AAAAAAAAAAAA', chat_data: '{}' },
+    address: routeAddress(route), command: 'telegram_widget_update', arguments: { widget_ref: 'w_AAAAAAAAAAAA', chat_data: '{}' },
   });
   const wireId = sent.wire_id;
   return waitFor(`${agent.name} command result`, async () => {
@@ -195,10 +195,10 @@ try {
   const shared = await createRoute(connector, 'shared-dm', '202');
   await connect(pa, owner);
   await connect(linda, shared);
-  await waitFor('named contact becomes the bound proxy', () => readMeta('owner-dm').peerName === pa.name);
+  await waitFor('named contact becomes the bound proxy', () => readMeta('owner-dm').peerAgentId === pa.id);
   assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'the bound contact passes');
-  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
-  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(contact_accepted\): PersonalAssistant@/);
+  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerAgentId], [pa.cid, pa.id]);
+  assert.ok(connector.output.includes(`[owner-dm] proxy agent bound (contact_accepted): ${pa.id}@${pa.cid}`));
 
   // 2. Offline: make owner-dm legacy (binding cleared), give shared-dm a second
   //    contact (ambiguous), and keep invites for later contacts.
@@ -232,10 +232,10 @@ try {
   await waitForConnector(connector, 2, 'restart restoring legacy routes');
   await waitFor('both routes restored', () =>
     connector.output.includes('[owner-dm] route restored') && connector.output.includes('[shared-dm] route restored') ? true : undefined);
-  assert.match(connector.output, /\[owner-dm\] proxy agent bound \(restore\): PersonalAssistant@/);
+  assert.ok(connector.output.includes(`[owner-dm] proxy agent bound (restore): ${pa.id}@${pa.cid}`));
   assert.match(connector.output, /\[shared-dm\] proxy agent not bound \(restore\): the route has 2 contacts/);
   const ownerAfter = readMeta('owner-dm');
-  assert.deepEqual([ownerAfter.peerCid, ownerAfter.peerName], [pa.cid, pa.name]);
+  assert.deepEqual([ownerAfter.peerCid, ownerAfter.peerAgentId], [pa.cid, pa.id]);
   // Binding the peer is a change of who handles the chat, so the binding revision moves by exactly one; nothing
   // else in the route changes (the incarnation included).
   const { bindingRevision: revisionAfter, ...restAfter } = withoutPeer(ownerAfter);
@@ -257,16 +257,22 @@ try {
   // 5. A new contact on the bound route never replaces it, and is refused.
   await connectWith(other, owner, otherOwnerInvite);
   await sleep(300);
-  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
+  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerAgentId], [pa.cid, pa.id]);
   assert.equal(await widgetVerdict(other, owner), 'not_authorized', 'another contact of the bound route is refused');
 
-  // 6. The binding survives restart.
+  // 6. Renaming the agent and the route's own identity changes neither: both are followed by agent ID,
+  // now and after the restart below.
+  await pa.client.renameAgent({ newName: 'Renamed Assistant' });
+  await other.client.renameAgent({ name: 'owner-dm', newName: 'Renamed route' });
+  assert.equal(await widgetVerdict(pa, owner), 'unknown_widget', 'the renamed agent is still the bound one');
+
+  // 7. The binding survives restart.
   keep(connector); await connector.stop();
   connector = startConnector();
   await waitForConnector(connector, 2, 'final restart');
   await waitFor('owner-dm restored again', () => connector.output.includes('[owner-dm] route restored') ? true : undefined);
   assert.doesNotMatch(connector.output, /\[owner-dm\] proxy agent bound/, 'a bound route is not re-bound');
-  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerName], [pa.cid, pa.name]);
+  assert.deepEqual([readMeta('owner-dm').peerCid, readMeta('owner-dm').peerAgentId], [pa.cid, pa.id]);
   assert.equal(await widgetVerdict(pa, owner), 'unknown_widget');
 
   keep(connector);

@@ -7,6 +7,7 @@
 // Run: node_modules/.bin/tsx tests/widgets.test.mjs
 
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,23 +23,23 @@ import {
 } from '../src/widgets.ts';
 
 const TOKEN = '123456:FAKE-token_for_tests_only_000000';
-// Agents are addresses `name@<principal CID>`. SIBLING shares AGENT_A's principal CID.
-const AGENT_A = `agent-a@${'A'.repeat(64)}`;
-const AGENT_B = `agent-b@${'B'.repeat(64)}`;
-const STRANGER = `stranger@${'C'.repeat(64)}`;
-const SIBLING = `sibling@${'A'.repeat(64)}`;
+// Agents are addresses `<agent ID>@<principal CID>`. SIBLING shares AGENT_A's principal CID.
+const AGENT_A = `${aid('agent-a')}@${'A'.repeat(64)}`;
+const AGENT_B = `${aid('agent-b')}@${'B'.repeat(64)}`;
+const STRANGER = `${aid('stranger')}@${'C'.repeat(64)}`;
+const SIBLING = `${aid('sibling')}@${'A'.repeat(64)}`;
 const CHAT_A = '1111';
 const CHAT_B = '2222';
 const tmpDirs = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'tg-widgets-')); tmpDirs.push(d); return d; };
 const ctx = (address, wire = 'req-wire') => {
   const at = address.lastIndexOf('@');
-  return Object.freeze({ sender_cid: address.slice(at + 1), sender_identity: address.slice(0, at), sender_name: 'Untrusted display name', request_wire_id: wire });
+  return Object.freeze({ sender_cid: address.slice(at + 1), sender_agent_id: address.slice(0, at), sender_name: 'Untrusted display name', request_wire_id: wire });
 };
-// A history sender: its principal CID (also the legacy `id`) and its identity name.
+// A history sender: its principal CID (also the legacy `id`) and its agent ID.
 const sender = (address) => {
   const at = address.lastIndexOf('@');
-  return { id: address.slice(at + 1), identity: address.slice(0, at), name: 'Untrusted display name', address };
+  return { id: address.slice(at + 1), agent_id: address.slice(0, at), name: 'Untrusted display name', address };
 };
 const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
 const HTML = readFileSync(new URL('../examples/widget-choice.html', import.meta.url), 'utf8');
@@ -630,7 +631,7 @@ try {
     assert.equal(t.of('sendWidget').length, 1);
     const results = daemon.filter((c) => c.method === 'sendCommandResult');
     assert.equal(results.length, 1);
-    assert.equal(results[0].args.contact, AGENT_A);
+    assert.equal(results[0].args.address, AGENT_A);
     assert.equal(results[0].args.reply_to_wire_id, 'c1');
     assert.equal(results[0].args.outcome.ok, true);
     assert.equal(results[0].args.outcome.result.status, 'sent');
