@@ -20,7 +20,7 @@ import {
   utf16Len,
   TELEGRAM_TEXT_LIMIT,
 } from '../src/format.ts';
-import { splitForMarkdownV2, parseReply, messageMarkdown } from '../src/telegram.ts';
+import { splitForMarkdownV2, chunkText, parseReply, messageMarkdown } from '../src/telegram.ts';
 
 let failures = 0;
 function assert(cond, msg) {
@@ -179,6 +179,43 @@ console.log('\n=== outbound: length limit counted AFTER escaping ===');
   assert(longPieces.length > 1, 'a long formatted message is split');
   assert(longPieces.every((p) => toMarkdownV2(p).length <= TELEGRAM_TEXT_LIMIT), 'every formatted piece fits');
   eq(longPieces.join(''), long, 'the formatted split is lossless');
+}
+
+console.log('\n=== outbound: a cut never splits an emoji ===');
+{
+  // An emoji is two UTF-16 units; a cut between them sends two broken halves.
+  const whole = (p) => !/^[\uDC00-\uDFFF]/.test(p) && !/[\uD800-\uDBFF]$/.test(p);
+  const plain = `${'a'.repeat(3999)}😀${'b'.repeat(10)}`; // the 4000-unit cut falls inside the emoji
+  const plainPieces = chunkText(plain, 4000);
+  eq(plainPieces.length, 2, 'plain text over the limit is two pieces');
+  assert(plainPieces.every((p) => p.length <= 4000), 'every plain piece stays within the limit');
+  assert(plainPieces.every(whole), 'no plain piece starts or ends inside an emoji');
+  eq(plainPieces[1].slice(0, 2), '😀', 'the emoji moves whole into the next piece');
+  eq(plainPieces.join(''), plain, 'the plain split loses nothing');
+
+  const md = `${'x'.repeat(TELEGRAM_TEXT_LIMIT - 1)}😀`; // no space or newline: the rendered cut falls inside the emoji
+  const mdPieces = splitForMarkdownV2(md);
+  eq(mdPieces.length, 2, 'Markdown over the limit is two pieces');
+  assert(mdPieces.every((p) => toMarkdownV2(p).length <= TELEGRAM_TEXT_LIMIT), 'every Markdown piece fits once rendered');
+  assert(mdPieces.every(whole), 'no Markdown piece starts or ends inside an emoji');
+  eq(mdPieces.join(''), md, 'the Markdown split loses nothing');
+}
+
+console.log('\n=== outbound: a preferred cut at the exact limit still fits ===');
+{
+  // The space or newline right after a full piece stays with that piece: it must not push it over the limit.
+  for (const [sep, name] of [[' ', 'space'], ['\n', 'newline']]) {
+    const text = `${'x'.repeat(TELEGRAM_TEXT_LIMIT)}${sep}y`;
+    const pieces = splitForMarkdownV2(text);
+    assert(pieces.length >= 2, `a ${name} right after the limit still splits the message`);
+    assert(pieces.every((p) => toMarkdownV2(p).length <= TELEGRAM_TEXT_LIMIT), `every piece fits once rendered (${name} at the limit)`);
+    eq(pieces.join(''), text, `the split loses nothing (${name} at the limit)`);
+    const early = `${'x'.repeat(TELEGRAM_TEXT_LIMIT - 1)}${sep}${'y'.repeat(10)}`;
+    const earlyPieces = splitForMarkdownV2(early);
+    assert(earlyPieces.every((p) => toMarkdownV2(p).length <= TELEGRAM_TEXT_LIMIT), `every piece fits once rendered (${name} just inside the limit)`);
+    eq(earlyPieces[0], `${'x'.repeat(TELEGRAM_TEXT_LIMIT - 1)}${sep}`, `a ${name} just inside the limit is still the preferred cut`);
+    eq(earlyPieces.join(''), early, `the split loses nothing (${name} just inside the limit)`);
+  }
 }
 
 console.log('\n=== the mandatory fallback trigger ===');

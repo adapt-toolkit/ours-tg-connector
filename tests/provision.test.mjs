@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, chmodSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyProvision } from '../src/provision.ts';
@@ -12,7 +12,7 @@ const operations = {
   async addBot(name, token) { createdBots++; bots.set(name, { token }); },
   async createConnection(cfg) {
     createdConnections++; connections.set(cfg.name, cfg);
-    return { cid: 'fixture-cid', invite: 'fixture-invite', botUsername: 'fixture_bot' };
+    return { cid: 'fixture-cid', address: 'alerts@fixture-cid', invite: 'fixture-invite', botUsername: 'fixture_bot' };
   },
 };
 const input = { bots: [{ name: 'primary', botToken: '12345678:full-secret' }],
@@ -45,4 +45,20 @@ try {
   connections.clear();
   await assert.rejects(() => applyProvision(state, operations), /creation failed/);
   console.log('PASS optional provisioning, repeat, complete-token/route conflicts and creation failure');
+
+  // Owner M1: readable 0644/0664 provision files in 0755/0775 directories are
+  // accepted (input AND provision-output reuse). No permission-bit refusal.
+  for (const [dirMode, fileMode] of [[0o755, 0o644], [0o775, 0o664]]) {
+    const dir = join(state, `m1-${dirMode.toString(8)}`);
+    mkdirSync(dir); chmodSync(dir, dirMode);
+    const ops = { bots: new Map(), connections: new Map(),
+      async addBot(name, token) { ops.bots.set(name, { token }); },
+      async createConnection(cfg) { ops.connections.set(cfg.name, cfg); return { cid: 'c', invite: 'i', botUsername: 'b' }; } };
+    writeFileSync(join(dir, 'provision.json'), JSON.stringify(input)); chmodSync(join(dir, 'provision.json'), fileMode);
+    assert.equal(await applyProvision(dir, ops), true, `provision.json ${fileMode.toString(8)} in dir ${dirMode.toString(8)} is applied`);
+    chmodSync(join(dir, 'provision-output.json'), fileMode);
+    assert.equal(await applyProvision(dir, ops), true, `provision-output.json ${fileMode.toString(8)} is reused (no refusal)`);
+    assert.equal(ops.connections.size, 1, 'reuse does not recreate the connection');
+  }
+  console.log('PASS M1: 0644/0664 provision files in 0755/0775 dirs are accepted (input and output reuse)');
 } finally { rmSync(state, { recursive: true, force: true }); }

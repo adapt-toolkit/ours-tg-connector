@@ -37,10 +37,13 @@ export const RETENTION_DAYS = 30;
 // the room it would have had on its own.
 export const MAX_ROWS = 4000;
 
+import {validEvidence,type Evidence} from './assistant-source';
+
 export interface MessageRow {
+  evidence?: Evidence;
   chatId: string; // string, so a large/negative Telegram id never loses precision
   messageId: number;
-  contactCid: string;
+  contactCid: string; // address of the peer at send time
   direction: 'inbound' | 'outbound';
   receiptState: ReceiptState;
   createdAt: string; // ISO-8601
@@ -99,6 +102,7 @@ function validRow(v: unknown): MessageRow | null {
     chatId: r.chatId,
     messageId: r.messageId,
     contactCid: typeof r.contactCid === 'string' ? r.contactCid : '',
+    ...(r.direction==='inbound'&&validEvidence(r.evidence)?{evidence:r.evidence}:{}),
     direction: dir,
     receiptState: state,
     createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date(0).toISOString(),
@@ -199,9 +203,9 @@ export class MessageMap {
   // Only INBOUND rows can be confirmed: a receipt covers a message WE sent over
   // ours, which is a Telegram message forwarded to the agent. An outbound row is a
   // message the agent sent to us — we emit receipts for those, never receive them.
-  applyReceipt(wireId: string, kind: ReceiptState): MessageRow | null {
+  applyReceipt(wireId: string, kind: ReceiptState, address: string): MessageRow | null {
     const row = this.data.messages[wireId];
-    if (!row || row.direction !== 'inbound') return null;
+    if (!address || !row || row.direction !== 'inbound' || row.contactCid !== address) return null;
     if (!isReceiptUpgrade(row.receiptState, kind)) return null;
     row.receiptState = kind;
     this.persist();

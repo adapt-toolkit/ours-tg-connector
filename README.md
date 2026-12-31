@@ -24,8 +24,12 @@ Two layers:
   (`add_bot`). One token == one `getUpdates` poll loop (Telegram allows only one
   consumer per token). The loop demultiplexes each update to a route by **chat-key**
   (`chatId`, or `chatId:threadId` for a forum topic).
-- **Route** — one ours identity in the shared daemon pinned to one chat-key,
-  bridged to one proxy agent. A route **references its bot by name**, so the token
+- **Route** — one ours identity (actor type `application`, named after the route,
+  in the daemon's default principal) pinned to one chat-key, bridged to one proxy
+  agent. The route records that agent's address — its principal CID plus its
+  agent ID, `peerCid` and `peerAgentId` in `connection.json` — because several
+  agents can share one principal CID. The route also records the agent ID of its own
+  identity (`identityId`). Renaming either side changes neither. A route **references its bot by name**, so the token
   lives in exactly one place; many routes share a bot. The invite a route emits is
   byte-compatible with the ours `add_contact` tool.
 
@@ -44,10 +48,13 @@ customers; escalate refunds to a human").
    it in the bot registry (`bots.json`).
 2. You run `add_new_connection` referencing that bot by name (`--bot <name>`) plus a
    chat id (+ optional `--thread-id` for a forum topic and `--bio` for the agent's
-   context). The connector mints a fresh identity, sets its name + bio, and prints
-   an **invite blob**.
+   context). The connector creates a fresh `application` identity, sets its name +
+   bio, and prints its address and an **invite blob**.
 3. You paste that blob into your proxy agent via its `add_contact`. The connector
    route identity — already live through the daemon — completes the encrypted-channel handshake.
+   The proxy agent must be in another principal than the route (another daemon, or
+   another principal of this one): identities of one principal talk directly and
+   do not redeem each other's invites.
 4. From then on:
    - every message in that chat/topic is forwarded to its agent as a JSON
      **message envelope** (sender + chat metadata, reply/forward context, and any
@@ -112,6 +119,57 @@ bypasses normal processing entirely.
 In a **privacy-mode** group only the `/id@<bot_username>` form is delivered (see the
 note above); in DMs and privacy-off groups bare `/id` works too. In a group with
 several bots, only the one named in `/id@<bot_username>` answers.
+
+### Connecting a chat from Ours (pairing)
+
+Ours App connects a chat to an agent or a native session without pasting ids.
+It goes through Fleet to the loopback control API:
+
+1. **Start.** `POST /pairings {botName, target}` returns a one-time code (16
+   characters, single use, valid for ten minutes), a `t.me/<bot>?start=<code>`
+   deep link and the group command `/connect@<bot> <code>`.
+2. **Send.** Sending the code in Telegram only **records what the bot saw**: the
+   chat, the topic and the sender. It never creates a route or forwards
+   anything, and the sender gets no authority. A chat that sends several wrong
+   codes is ignored for a while.
+3. **Confirm.** The App shows what was observed. `POST /pairings/<code>/confirm`
+   is the only call that creates the route. It carries `expectedRoute` and
+   `expectedRevision`: the route the chat goes to now and its binding revision,
+   as the person saw them (`replaces.route`, `replaces.revision`), or `null`
+   for a chat with no route. The revision is an opaque token: it moves on every
+   change of who handles the chat, and a route created again for the same chat
+   (after a disconnect) starts a new incarnation, so a route that kept its name
+   but now goes elsewhere, or was recreated, is a different binding. If the chat's binding differs by then, nothing changes and
+   the answer is `binding_changed` with the fresh state. Replacing also needs
+   `{"replace": true}`. A replacement changes the existing route in place (its
+   handler and who connected it), so the route keeps its name and Ours identity.
+   Confirming and cancelling one pairing are serialized: only one of them
+   consumes it. A failure leaves the earlier binding intact and the pairing open.
+
+The route delivers to the target's Ours identity on the same daemon from the
+start. Its bio says that messages come from the chat's participants, who are
+not Ours Owners. `GET /bots` lists each bot's chats and who handles them; it
+never includes the token; each route carries its binding `revision`.
+`PATCH /connections/<route> {target, expectedRevision}` changes the handler and
+`DELETE /connections/<route>?expectedRevision=<token>` disconnects the chat. Both
+take the bot's turn (serialized with confirmations, cancellations and token
+changes) and answer `binding_changed` with the route's fresh state when its
+revision moved since the person saw it. The CLI may omit the revision on
+delete; `PATCH` requires it.
+
+`/id_json` (or `/id_json@<bot_username>`) answers with versioned identifiers:
+`{"v":1,"bot":…,"chat":…,"topic":…,"sender":…}`. This is a manual fallback.
+`POST /pairings/manual` accepts a pasted result only if the bot can reach that
+chat, and records it as **unverified**. It still needs the same confirmation.
+Pasted output authenticates no one.
+
+Each bot in `GET /bots` carries `healthy`. It becomes `false` with
+`error: "token_rejected"` once Telegram rejects the token, for example after it
+was revoked or regenerated in BotFather. `PATCH /bots/<name> {botToken}` repairs
+the bot in place. The new token must belong to the same bot (same `@username`)
+and is checked with `getMe` before anything changes. The bot's chats, routes and
+update offset are kept. Errors name no token: `invalid_token`, `other_bot`,
+`duplicate_token`, `bot_not_found`.
 
 ### Message envelope
 

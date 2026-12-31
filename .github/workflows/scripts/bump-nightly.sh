@@ -56,6 +56,13 @@ base="$(printf '%s\n%s\n' "$local_v" "$pub_v" | sort -V | tail -1)"
 log "$NAME: local $local_v, published(@latest) $pub_v -> base $base"
 
 nightly_base="$(bump "$base" "$LEVEL")"                            # e.g. 0.1.7 -> 0.1.8
+# Breaking version line: NIGHTLY_BASE_MAJOR=<M> starts the nightlies at <M>.0.0-nightly.N while the stable base
+# is below major <M>, so the first publication of a breaking release can never fall back to the old line.
+# Once a stable <M>.x is published the option has no effect and the normal bump applies.
+if [[ -n "${NIGHTLY_BASE_MAJOR:-}" ]]; then
+  [[ "$NIGHTLY_BASE_MAJOR" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "invalid nightly base major" >&2; exit 1; }
+  if (( ${base%%.*} < NIGHTLY_BASE_MAJOR )); then nightly_base="${NIGHTLY_BASE_MAJOR}.0.0"; fi
+fi
 maxn="$(nightly_max_index "$NAME" "$nightly_base")"
 UNIFIED="${nightly_base}-nightly.$((maxn + 1))"
 log "nightly: base $base -> $nightly_base -> $UNIFIED (N = $maxn + 1)"

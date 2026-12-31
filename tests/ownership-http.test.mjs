@@ -2,6 +2,7 @@
 // daemon lifecycle is covered separately; here every SDK request and its order
 // is observable without importing daemon internals.
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
@@ -42,10 +43,10 @@ const fakeDaemon = createServer(async (req, res) => {
     calls.push({ op: 'globalIdentities', route: '', args: {}, lease: String(req.headers['x-ours-lease-token'] ?? '') });
     return json(res, 200, {
       identities: [
-        { name: 'ForeignGlobal' },
-        { name: 'RestoredRoute' },
-        { name: 'BoundRoute' },
-        { name: 'RemoveFails' },
+        { id: aid('ForeignGlobal'), name: 'ForeignGlobal' },
+        { id: aid('RestoredRoute'), name: 'Renamed since' },
+        { id: aid('BoundRoute'), name: 'BoundRoute' },
+        { id: aid('RemoveFails'), name: 'RemoveFails' },
       ],
     });
   }
@@ -70,17 +71,17 @@ const fakeDaemon = createServer(async (req, res) => {
     if (route === 'BoundRoute') {
       return json(res, 400, { error: { code: 'BOUND_ELSEWHERE', message: 'identity is held by another live session' } });
     }
-    return json(res, 200, { name: args.name, cid: route.padEnd(64, 'A').slice(0, 64), switchedFrom: null });
+    return json(res, 200, { id: args.id, name: route, cid: route.padEnd(64, 'A').slice(0, 64), switchedFrom: null });
   }
   if (op === 'releaseLease' && releaseFailure && route === 'SnapshotMissing') {
     return json(res, 403, { error: { code: 'UNAUTHORIZED', message: 'fixture release rejected' } });
   }
   if (op === 'releaseLease') return json(res, 200, { released: route ? [route] : [] });
   if (op === 'removeIdentity') {
-    if (args.name === 'RemoveFails') {
+    if (args.id === aid('RemoveFails')) {
       return json(res, 400, { error: { code: 'BOUND_ELSEWHERE', message: 'RemoveFails is held by another live session' } });
     }
-    return json(res, 200, { name: args.name, kind: 'permanent' });
+    return json(res, 200, { id: args.id, name: route, kind: 'permanent' });
   }
   if (op === 'listIncomingMessages') return json(res, 200, []);
   if (op === 'listIncomingFiles') return json(res, 200, []);
@@ -103,7 +104,7 @@ for (const [name, chatId, leaseToken] of routeRecords) {
   mkdirSync(dir);
   writeFileSync(join(dir, 'connection.json'), JSON.stringify({
     v: 1, name, botName: 'fixture', chatId, threadId: '', label: '', bio: `${name} bio`,
-    payloadMode: 'plain', deniedMessage: '', peerCid: '', leaseToken,
+    payloadMode: 'plain', deniedMessage: '', peerCid: '', peerAgentId: '', identityId: aid(name), leaseToken,
     createdAt: new Date(0).toISOString(),
   }), { mode: 0o600 });
 }
@@ -164,7 +165,7 @@ try {
       `${call.route} uses its exact persisted lease token`);
   }
   const boundChoose = chooses.find((call) => call.route === 'BoundRoute');
-  assert.deepEqual(boundChoose?.args, { name: 'BoundRoute', force: false },
+  assert.deepEqual(boundChoose?.args, { id: aid('BoundRoute'), force: false },
     'BOUND_ELSEWHERE is surfaced without ever sending force:true');
   assert.equal(calls.some((call) => call.op === 'createIdentity'), false,
     'NO_SUCH restore never silently recreates a persisted identity');

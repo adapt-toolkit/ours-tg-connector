@@ -1,10 +1,11 @@
+import type { HistoryMessage } from '@ours.network/sdk';
 import type { ReceiptState } from './receipts';
 
 export interface ReceiptHistoryItem {
   wire_id: string;
-  peer: { id: string; name: string };
+  peer: Pick<HistoryMessage['peer'], 'address'>;
   direction: 'in' | 'out';
-  delivery_state: 'sent' | 'delivered' | 'read' | null;
+  delivery_state: HistoryMessage['delivery_state'];
 }
 
 export interface ReceiptHistoryClient {
@@ -24,11 +25,11 @@ export interface ReceiptHistoryClient {
 // MessageMap, making replayed pages and duplicate notifications harmless.
 export async function reconcileReceiptHistory(
   client: ReceiptHistoryClient,
-  retainedWireIds: ReadonlySet<string>,
-  apply: (senderCid: string, kind: ReceiptState, wireIds: string[]) => Promise<void>,
+  retainedPeers: ReadonlyMap<string, string>,
+  apply: (address: string, kind: ReceiptState, wireIds: string[]) => Promise<void>,
 ): Promise<number> {
-  if (retainedWireIds.size === 0) return 0;
-  const remaining = new Set(retainedWireIds);
+  if (retainedPeers.size === 0) return 0;
+  const remaining = new Map(retainedPeers);
   let beforeSeq: number | undefined;
   let reconciled = 0;
   for (;;) {
@@ -38,9 +39,11 @@ export async function reconcileReceiptHistory(
       ...(beforeSeq !== undefined ? { before_seq: beforeSeq } : {}),
     });
     for (const item of page.items) {
-      if (!remaining.delete(item.wire_id)) continue;
+      const address = item.peer.address;
+      if (item.direction !== 'out' || !address || remaining.get(item.wire_id) !== address) continue;
+      remaining.delete(item.wire_id);
       if (item.delivery_state === 'delivered' || item.delivery_state === 'read') {
-        await apply(item.peer.id, item.delivery_state, [item.wire_id]);
+        await apply(address, item.delivery_state, [item.wire_id]);
         reconciled += 1;
       }
     }

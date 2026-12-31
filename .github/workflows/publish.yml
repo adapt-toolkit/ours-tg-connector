@@ -47,7 +47,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Compile MUFL packet (repos with mufl sources only)
-        run: if [ -x scripts/compile-mufl.sh ]; then scripts/compile-mufl.sh; fi
+        run: if [ -f scripts/compile-mufl.sh ]; then bash scripts/compile-mufl.sh; fi
       - run: npm run typecheck --if-present
       - run: npm run build
       - run: npm test --if-present
@@ -105,7 +105,7 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm ci
       - name: Compile MUFL packet (repos with mufl sources only)
-        run: if [ -x scripts/compile-mufl.sh ]; then scripts/compile-mufl.sh; fi
+        run: if [ -f scripts/compile-mufl.sh ]; then bash scripts/compile-mufl.sh; fi
       - run: npm run build
       # FAIL-CLOSED before the stable publish: asserts we are on main and the version is a
       # clean X.Y.Z (no pre-release suffix). A nightly build can never reach this job
@@ -142,8 +142,11 @@ jobs:
       - run: npm ci
       - name: Compute ephemeral -nightly.N version (working tree only, not committed)
         run: bash .github/workflows/scripts/bump-nightly.sh
+        env:
+          # Breaking version line for the principal-identities release: 3.0.0-nightly.N.
+          NIGHTLY_BASE_MAJOR: "3"
       - name: Compile MUFL packet (migration core)
-        run: if [ -x scripts/compile-mufl.sh ]; then scripts/compile-mufl.sh; fi
+        run: if [ -f scripts/compile-mufl.sh ]; then bash scripts/compile-mufl.sh; fi
       - run: npm run build
       # publish-nightly.sh runs the fail-closed guard then `npm publish --tag nightly`
       # atomically — there is no path from here to @latest.

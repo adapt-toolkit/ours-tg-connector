@@ -182,6 +182,8 @@ export function buildEnvelope(
   const envelope = {
     v: ENVELOPE_VERSION,
     source: 'telegram',
+    update_id: m.update_id,
+    edited: m.edited === true,
     message_id: m.message_id,
     date: isoDate(m.date),
     from: { id: m.from_id, name: m.from, username: m.from_username },

@@ -23,7 +23,7 @@
 // by the widget's code and may be sent in the background without a tap, so it
 // is untrusted input and never proof that a person approved anything.
 //
-// AUTHORIZATION. Only the route's proxy agent (cfg.peerCid) may send or update,
+// AUTHORIZATION. Only the route's proxy agent (its address cfg.peerAgentId@cfg.peerCid) may send or update,
 // only into the route's own fixed private chat (a positive chat id, no topic),
 // and only widgets it sent itself. Telegram ids are never taken from the agent:
 // an update names the connector-issued widget_ref and the stored chat/message
@@ -43,6 +43,7 @@ import * as fs from 'node:fs';
 import { join } from 'node:path';
 
 import type { JsonValue, RegisteredCommand, CommandContext } from '@ours.network/sdk';
+import { peerAddress } from './proxy-binding';
 import type { SendWidgetParams, TelegramWidgetQuery, WidgetEditOutcome, WidgetSendOutcome } from './telegram';
 
 // Limits from https://core.telegram.org/bots/widgets#limits (checked 2026-11-10).
@@ -124,7 +125,7 @@ export interface WidgetRecord {
   ref: string;
   requestId: string;
   payloadHash: string; // sha256 of the send arguments, to spot a reused request_id
-  owner: string; // contact cid that sent the command
+  owner: string; // contact address `<agent ID>@<principal CID>` that sent the command
   chatId: string;
   messageId: number; // 0 unless sent
   status: WidgetStatus;
@@ -298,7 +299,12 @@ export interface WidgetRouteView {
   name: string;
   chatId: string;
   threadId: string;
-  peerCid: string;
+  peer: string; // the bound proxy agent's address `<agent ID>@<principal CID>`, '' while unbound
+}
+
+// The SDK authenticates the sender's principal CID; the agent ID is what that principal says.
+export function senderAddress(ctx: Readonly<CommandContext>): string {
+  return peerAddress({ peerCid: ctx.sender_cid, peerAgentId: ctx.sender_agent_id });
 }
 
 export interface WidgetTelegram {
@@ -312,7 +318,7 @@ export interface WidgetTelegram {
 }
 
 export interface WidgetDeps {
-  route: () => WidgetRouteView; // live view: peerCid is set once, when the route binds its agent
+  route: () => WidgetRouteView; // live view: peer is set once, when the route binds its agent
   tg: WidgetTelegram;
   store: WidgetStore;
   log: (msg: string) => void;
@@ -323,7 +329,7 @@ export interface WidgetDeps {
 
 // The binding a command is authorized against: unbound routes are re-evaluated first.
 async function routeForCommand(deps: WidgetDeps): Promise<WidgetRouteView> {
-  if (!deps.route().peerCid && deps.ensureBound) await deps.ensureBound('command');
+  if (!deps.route().peer && deps.ensureBound) await deps.ensureBound('command');
   return deps.route();
 }
 
@@ -379,7 +385,7 @@ function authorize(route: WidgetRouteView, ctx: Readonly<CommandContext>): Resul
   if (!widgetEligible(route.chatId, route.threadId)) {
     return refuse('unsupported_route', 'widgets need a route pinned to one private Telegram chat');
   }
-  if (!route.peerCid || ctx.sender_cid !== route.peerCid) {
+  if (!route.peer || senderAddress(ctx) !== route.peer) {
     return refuse('not_authorized', 'only the agent connected to this route may use its widgets');
   }
   return null;
@@ -411,7 +417,7 @@ export async function sendWidgetCommand(deps: WidgetDeps, args: JsonValue, ctx: 
   }
   if (deps.store.broken) return refuse('ledger_unavailable', 'widget records for this route are unreadable; an operator must repair them');
   const payloadHash = createHash('sha256').update(JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]))).digest('hex');
-  const previous = deps.store.byRequest(ctx.sender_cid, requestId);
+  const previous = deps.store.byRequest(senderAddress(ctx), requestId);
   if (previous) {
     if (previous.payloadHash !== payloadHash) {
       return {
@@ -448,7 +454,7 @@ export async function sendWidgetCommand(deps: WidgetDeps, args: JsonValue, ctx: 
 
   let rec: WidgetRecord;
   try {
-    rec = deps.store.begin(ctx.sender_cid, requestId, payloadHash, route.chatId);
+    rec = deps.store.begin(senderAddress(ctx), requestId, payloadHash, route.chatId);
   } catch (err) {
     deps.log(`[${route.name}] widget record write failed, not sending: ${String(err)}`);
     return refuse('state_unwritable', 'the connector could not record the send; nothing was sent');
@@ -504,7 +510,7 @@ export async function updateWidgetCommand(deps: WidgetDeps, args: JsonValue, ctx
   if (deps.store.broken) return refuse('ledger_unavailable', 'widget records for this route are unreadable; an operator must repair them');
   const rec = deps.store.byRef(ref);
   // Unknown, foreign and unsent widgets are indistinguishable to the caller.
-  if (!rec || rec.owner !== ctx.sender_cid || rec.chatId !== route.chatId || rec.status !== 'sent') {
+  if (!rec || rec.owner !== senderAddress(ctx) || rec.chatId !== route.chatId || rec.status !== 'sent') {
     return refuse('unknown_widget', 'no sent widget with that widget_ref belongs to you on this route');
   }
   const r = await deps.tg.editMessageWidgetData(Number(rec.chatId), rec.messageId, {
@@ -579,7 +585,7 @@ export async function handleWidgetQuery(
   if (n < 1 || n > WIDGET_QUERY_DATA_MAX_BYTES || textProblem(q.data)) return refuseQuery('malformed data');
   const rec = route.store.byMessage(view.chatId, q.message_id);
   if (!rec) return refuseQuery(`message ${q.message_id} is not a widget sent through this route`);
-  if (!view.peerCid || rec.owner !== view.peerCid) return refuseQuery('the widget\'s agent is no longer this route\'s agent');
+  if (!view.peer || rec.owner !== view.peer) return refuseQuery('the widget\'s agent is no longer this route\'s agent');
   // Only a query bound to one of our widgets enters the dedupe ring, so
   // unrelated ids cannot push live ones out.
   const claim = route.store.claimQuery(q.id);
